@@ -11,10 +11,13 @@ Captured from the actual application running locally. This unauthenticated view 
 ## Current implementation
 
 - Go `net/http` API, SQLite persistence, embedded vanilla HTML/JS dashboard.
-- Bearer API-key check; bounded request; SQLite-backed pending queue with atomic capacity admission, transactional claims, expiring leases, renewal, and token-fenced completion; four local simulated workers; browser SSE protected by an HttpOnly/SameSite cookie session minted after API-key auth.
+- Authenticated notification intake, atomic queue admission, durable retry scheduling, lease renewal and token-fenced completion.
+- Local in-app inbox with persistent read state and recipient-scoped bearer principals; admin principal configured by `GONOTIFY_API_KEY`, optional recipient credential map by `GONOTIFY_PRINCIPALS_JSON` (JSON token-to-principal map).
+- Persistent `Idempotency-Key` handling, scoped per authenticated principal; identical validated requests return the accepted notification, changed payloads return HTTP 409.
+- Simulated adapter for deterministic/local use. Optional SMTP adapter stays disabled unless `GONOTIFY_SMTP_ENABLED=true`; supports disabled, required STARTTLS, or implicit TLS modes.
 - Runs on `127.0.0.1:8080` only.
 
-**Not implemented yet:** full admin authentication/CSRF, true in-app inbox, email adapter, retries, DLQ, idempotency, full API, rate limits, metrics, Docker, complete documentation, E2E/security testing. GitHub Actions verifies formatting, vet, race tests, build, and module integrity on each main push. Two-process SQLite claim/capacity tests and delayed lease-renewal/recovery tests pass using child test processes. Worker claim processing now has bounded context timeout, periodic lease renewal, and token-fenced completion. Multi-instance deployment remains unsupported: tests do not run two complete HTTP server lifecycles or restart a server during delayed work; browser sessions/SSE subscribers remain process-local. The current worker's `delivered` state represents prototype local processing only—not external delivery.
+SMTP uses at-least-once processing: a relay may accept a message before process failure prevents local completion, causing duplicate external mail. Request idempotency prevents duplicate acceptance only; it does not ensure exactly-once SMTP delivery. Recipient tokens are supplied through environment configuration; there is no rotation/revocation UI. SMTP protocol delivery and required-TLS downgrade refusal are tested against loopback fixtures; successful TLS negotiation/auth interoperability is not yet verified. No external recipient is contacted. Full security redesign, DLQ, rate limits, metrics, Docker, complete documentation and E2E remain outside this prototype. Browser sessions/SSE remain process-local; multi-instance deployment is unsupported.
 
 ## Run
 
@@ -25,6 +28,8 @@ GONOTIFY_API_KEY='replace-with-a-private-random-32-character-key' go run ./cmd/g
 ```
 
 SQLite file defaults to `./data/gonotify.db`. The server binds to localhost. Open http://127.0.0.1:8080 and enter the same key. Do not expose this prototype to a network or use production credentials/data.
+
+Optional recipient credentials use `GONOTIFY_PRINCIPALS_JSON`, a JSON object mapping bearer tokens (minimum 32 characters) to recipient IDs. Never commit these values. SMTP remains disabled unless `GONOTIFY_SMTP_ENABLED=true`; when enabled, configure `GONOTIFY_SMTP_HOST`, `GONOTIFY_SMTP_FROM`, and `GONOTIFY_SMTP_TLS_MODE` (`starttls-required` recommended, or `implicit`; `disabled` is unauthenticated plaintext only). Optional port defaults to 587; optional username/password require TLS. SMTP delivery may duplicate after relay acceptance and process failure; request idempotency is not exactly-once delivery.
 
 Create a notification:
 

@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,6 +38,697 @@ func testApp(t *testing.T) *App {
 	return &App{db: db, key: "test-key", owner: "test-owner", capacity: 1000, subs: make(map[chan Notification]struct{})}
 }
 
+func TestCreateIdempotencyReturnsSameRecordAndConflictsOnChangedPayload(t *testing.T) {
+	a := testApp(t)
+	a.capacity = 1
+	create := func(body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/notifications", strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer test-key")
+		r.Header.Set("Idempotency-Key", "request-001")
+		w := httptest.NewRecorder()
+		a.handler().ServeHTTP(w, r)
+		return w
+	}
+	body := `{"channel":"simulated","recipient":"u","subject":"s","message":"m"}`
+	first := create(body)
+	second := create(body)
+	if first.Code != http.StatusAccepted || second.Code != http.StatusAccepted {
+		t.Fatalf("statuses %d %d", first.Code, second.Code)
+	}
+	var a1, a2 Notification
+	if err := json.Unmarshal(first.Body.Bytes(), &a1); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(second.Body.Bytes(), &a2); err != nil {
+		t.Fatal(err)
+	}
+	if a1.ID == "" || a1.ID != a2.ID {
+		t.Fatalf("duplicate ids %q %q", a1.ID, a2.ID)
+	}
+	if got := create(`{"channel":"simulated","recipient":"u","subject":"changed","message":"m"}`); got.Code != http.StatusConflict {
+		t.Fatalf("changed key status=%d body=%s", got.Code, got.Body.String())
+	}
+	var count int
+	if err := a.db.QueryRow(`SELECT count(*) FROM notifications`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("rows=%d err=%v", count, err)
+	}
+}
+
+func TestVersionedMigrationPreservesLegacyNotificationRows(t *testing.T) {
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "legacy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err = db.Exec(`CREATE TABLE notifications(id TEXT PRIMARY KEY,channel TEXT NOT NULL,recipient TEXT NOT NULL,subject TEXT NOT NULL,message TEXT NOT NULL,priority TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',created_at TEXT NOT NULL,lease_owner TEXT NOT NULL DEFAULT '',lease_until TEXT NOT NULL DEFAULT ''); INSERT INTO notifications(id,channel,recipient,subject,message,priority,status,created_at) VALUES('legacy-row','in_app','u','old','body','normal','pending','2026-01-01T00:00:00Z'); PRAGMA user_version=1`); err != nil {
+		t.Fatal(err)
+	}
+	if err = migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	if err = migrate(db); err != nil {
+		t.Fatalf("repeated migration: %v", err)
+	}
+	var version int
+	var subject string
+	if err = db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.QueryRow(`SELECT subject FROM notifications WHERE id='legacy-row'`).Scan(&subject); err != nil {
+		t.Fatal(err)
+	}
+	if version != 3 || subject != "old" {
+		t.Fatalf("version=%d subject=%q", version, subject)
+	}
+}
+
+func TestIdempotencySurvivesDatabaseRestartAndDuplicateUsesNoCapacity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "restart.db")
+	open := func() *sql.DB {
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		db.SetMaxOpenConns(1)
+		if err = migrate(db); err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	db := open()
+	a := &App{db: db, key: "admin-key", capacity: 1, subs: map[chan Notification]struct{}{}}
+	create := func() *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/notifications", strings.NewReader(`{"channel":"in_app","recipient":"u","subject":"s","message":"m"}`))
+		r.Header.Set("Authorization", "Bearer admin-key")
+		r.Header.Set("Idempotency-Key", "persist-01")
+		w := httptest.NewRecorder()
+		a.handler().ServeHTTP(w, r)
+		return w
+	}
+	first := create()
+	if first.Code != http.StatusAccepted {
+		t.Fatalf("first status=%d body=%s", first.Code, first.Body.String())
+	}
+	var original Notification
+	if err := json.Unmarshal(first.Body.Bytes(), &original); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = open()
+	defer db.Close()
+	a.db = db
+	dup := create()
+	if dup.Code != http.StatusAccepted {
+		t.Fatalf("duplicate after restart status=%d body=%s", dup.Code, dup.Body.String())
+	}
+	var repeated Notification
+	if err := json.Unmarshal(dup.Body.Bytes(), &repeated); err != nil {
+		t.Fatal(err)
+	}
+	if repeated.ID != original.ID {
+		t.Fatalf("IDs differ across restart %q %q", original.ID, repeated.ID)
+	}
+	var count int
+	if err := db.QueryRow(`SELECT count(*) FROM notifications`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("queue rows=%d err=%v", count, err)
+	}
+}
+
+func TestIdempotencyKeysAreScopedToAuthenticatedPrincipal(t *testing.T) {
+	a := testApp(t)
+	a.principals = map[string]string{"principal-token-alpha": "alpha", "principal-token-bravo": "bravo"}
+	create := func(token, recipient string) *httptest.ResponseRecorder {
+		body := fmt.Sprintf(`{"channel":"simulated","recipient":%q,"subject":"same","message":"m"}`, recipient)
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/notifications", strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("Idempotency-Key", "shared-key")
+		w := httptest.NewRecorder()
+		a.handler().ServeHTTP(w, r)
+		return w
+	}
+	one, two := create("principal-token-alpha", "alpha"), create("principal-token-bravo", "bravo")
+	if one.Code != http.StatusAccepted || two.Code != http.StatusAccepted {
+		t.Fatalf("statuses=%d,%d", one.Code, two.Code)
+	}
+	var n1, n2 Notification
+	_ = json.Unmarshal(one.Body.Bytes(), &n1)
+	_ = json.Unmarshal(two.Body.Bytes(), &n2)
+	if n1.ID == n2.ID {
+		t.Fatal("distinct principals shared idempotency record")
+	}
+	var count int
+	if err := a.db.QueryRow(`SELECT count(*) FROM notifications`).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("rows=%d err=%v", count, err)
+	}
+}
+
+func TestIdempotencyConcurrentDuplicateSubmissions(t *testing.T) {
+	a := testApp(t)
+	a.capacity = 1
+	const count = 12
+	ids := make(chan string, count)
+	statuses := make(chan int, count)
+	var wg sync.WaitGroup
+	for range count {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := httptest.NewRequest(http.MethodPost, "/api/v1/notifications", strings.NewReader(`{"channel":"simulated","recipient":"u","subject":"s","message":"m"}`))
+			r.Header.Set("Authorization", "Bearer test-key")
+			r.Header.Set("Idempotency-Key", "concurrent-key")
+			w := httptest.NewRecorder()
+			a.handler().ServeHTTP(w, r)
+			statuses <- w.Code
+			var n Notification
+			if w.Code == http.StatusAccepted && json.Unmarshal(w.Body.Bytes(), &n) == nil {
+				ids <- n.ID
+			}
+		}()
+	}
+	wg.Wait()
+	close(ids)
+	close(statuses)
+	unique := map[string]bool{}
+	for id := range ids {
+		unique[id] = true
+	}
+	for status := range statuses {
+		if status != http.StatusAccepted {
+			t.Errorf("status=%d", status)
+		}
+	}
+	if len(unique) != 1 {
+		t.Fatalf("ids=%v", unique)
+	}
+	var rows int
+	if err := a.db.QueryRow(`SELECT count(*) FROM notifications`).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("rows=%d err=%v", rows, err)
+	}
+}
+
+func TestConcurrentDistinctSubmissionsRespectQueueCapacity(t *testing.T) {
+	a := testApp(t)
+	a.capacity = 3
+	const total = 10
+	statuses := make(chan int, total)
+	var wg sync.WaitGroup
+	for i := 0; i < total; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			body := fmt.Sprintf(`{"channel":"simulated","recipient":"u","subject":"s%d","message":"m"}`, i)
+			r := httptest.NewRequest(http.MethodPost, "/api/v1/notifications", strings.NewReader(body))
+			r.Header.Set("Authorization", "Bearer test-key")
+			w := httptest.NewRecorder()
+			a.handler().ServeHTTP(w, r)
+			statuses <- w.Code
+		}(i)
+	}
+	wg.Wait()
+	close(statuses)
+	accepted, rejected := 0, 0
+	for s := range statuses {
+		if s == http.StatusAccepted {
+			accepted++
+		} else if s == http.StatusServiceUnavailable {
+			rejected++
+		} else {
+			t.Errorf("unexpected status %d", s)
+		}
+	}
+	var rows int
+	if err := a.db.QueryRow(`SELECT count(*) FROM notifications WHERE status IN ('pending','processing','retry_scheduled')`).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if accepted != 3 || rejected != total-3 || rows != 3 {
+		t.Fatalf("accepted=%d rejected=%d queue rows=%d", accepted, rejected, rows)
+	}
+}
+
+func TestWorkerSimulatedPermanentAndExhaustedFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		results []error
+		max     int
+	}{{"permanent", []error{errPermanent}, 3}, {"exhausted", []error{errTransient, errTransient, errTransient}, 2}} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := testApp(t)
+			a.leaseDuration = 300 * time.Millisecond
+			a.jobTimeout = time.Second
+			a.retryBase = 5 * time.Millisecond
+			a.retryMaxDelay = 5 * time.Millisecond
+			a.retrySample = func() float64 { return .5 }
+			a.maxAttempts = tc.max
+			a.adapters = map[string]DeliveryAdapter{"simulated": &simulatedAdapter{results: append([]error{}, tc.results...)}}
+			insertPending(t, a, "worker-failure")
+			if _, err := a.db.Exec(`UPDATE notifications SET channel='simulated',max_attempts=? WHERE id='worker-failure'`, tc.max); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() { defer close(done); a.worker(ctx) }()
+			defer func() { cancel(); <-done }()
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				var status string
+				if err := a.db.QueryRow(`SELECT status FROM notifications WHERE id='worker-failure'`).Scan(&status); err == nil && status == "failed" {
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			t.Fatal("worker did not terminalize failure")
+		})
+	}
+}
+
+func TestWorkerRunsSimulatedRetrySequenceToSuccess(t *testing.T) {
+	a := testApp(t)
+	a.leaseDuration = 300 * time.Millisecond
+	a.jobTimeout = time.Second
+	a.retryBase = 5 * time.Millisecond
+	a.retryMaxDelay = 5 * time.Millisecond
+	a.retrySample = func() float64 { return .5 }
+	a.maxAttempts = 3
+	a.adapters = map[string]DeliveryAdapter{"simulated": &simulatedAdapter{results: []error{errTransient, nil}}}
+	insertPending(t, a, "worker-sim-retry")
+	if _, err := a.db.Exec(`UPDATE notifications SET channel='simulated' WHERE id='worker-sim-retry'`); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); a.worker(ctx) }()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		var status string
+		var attempts int
+		err := a.db.QueryRow(`SELECT status,attempts FROM notifications WHERE id='worker-sim-retry'`).Scan(&status, &attempts)
+		if err == nil && status == "delivered" {
+			cancel()
+			<-done
+			if attempts != 2 {
+				t.Fatalf("attempts=%d want 2", attempts)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	var status string
+	_ = a.db.QueryRow(`SELECT status FROM notifications WHERE id='worker-sim-retry'`).Scan(&status)
+	t.Fatalf("worker retry did not deliver; status=%s", status)
+}
+
+func TestSimulatedAdapterTimeoutIsEnforced(t *testing.T) {
+	adapter := &simulatedAdapter{delay: time.Second}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	err := adapter.Deliver(ctx, Notification{ID: "synthetic"})
+	if err == nil || !isRetryable(err) {
+		t.Fatalf("timeout error=%v", err)
+	}
+	if time.Since(started) > 250*time.Millisecond {
+		t.Fatalf("timeout took %s", time.Since(started))
+	}
+}
+
+func TestSimulatedAdapterReturnsDeterministicResultsAndHonorsContext(t *testing.T) {
+	a := testApp(t)
+	adapter := &simulatedAdapter{results: []error{errTransient, errPermanent}}
+	a.adapters = map[string]DeliveryAdapter{"simulated": adapter}
+	n := Notification{ID: "stable-id", Channel: "simulated"}
+	if err := a.delivery(context.Background(), n); !isRetryable(err) {
+		t.Fatalf("first result=%v want retryable", err)
+	}
+	if err := a.delivery(context.Background(), n); err == nil || isRetryable(err) {
+		t.Fatalf("second result=%v want permanent", err)
+	}
+	if err := a.delivery(context.Background(), n); err != nil {
+		t.Fatalf("success result=%v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := a.delivery(ctx, n); !isRetryable(err) {
+		t.Fatalf("cancelled result=%v", err)
+	}
+}
+
+func TestHTTPInAppCreateRunsThroughWorkerAndInboxAPI(t *testing.T) {
+	a := testApp(t)
+	a.principals = map[string]string{"recipient-test-token": "recipient"}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); a.worker(ctx) }()
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/notifications", strings.NewReader(`{"channel":"in_app","recipient":"recipient","subject":"synthetic","message":"queued via HTTP"}`))
+	r.Header.Set("Authorization", "Bearer recipient-test-token")
+	w := httptest.NewRecorder()
+	a.handler().ServeHTTP(w, r)
+	if w.Code != http.StatusAccepted {
+		cancel()
+		<-done
+		t.Fatalf("create=%d %s", w.Code, w.Body.String())
+	}
+	var n Notification
+	if err := json.Unmarshal(w.Body.Bytes(), &n); err != nil {
+		cancel()
+		<-done
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		var status string
+		if err := a.db.QueryRow(`SELECT status FROM notifications WHERE id=?`, n.ID).Scan(&status); err == nil && status == "delivered" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	inboxReq := httptest.NewRequest(http.MethodGet, "/api/v1/inbox", nil)
+	inboxReq.Header.Set("Authorization", "Bearer recipient-test-token")
+	inboxW := httptest.NewRecorder()
+	a.handler().ServeHTTP(inboxW, inboxReq)
+	cancel()
+	<-done
+	if inboxW.Code != http.StatusOK {
+		t.Fatalf("inbox=%d %s", inboxW.Code, inboxW.Body.String())
+	}
+	var messages []inboxMessage
+	if err := json.Unmarshal(inboxW.Body.Bytes(), &messages); err != nil || len(messages) != 1 || messages[0].NotificationID != n.ID {
+		t.Fatalf("inbox=%v err=%v", messages, err)
+	}
+}
+
+func TestInboxPersistsAcrossDatabaseRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "inbox-restart.db")
+	open := func() *sql.DB {
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		db.SetMaxOpenConns(1)
+		if err = migrate(db); err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	db := open()
+	a := &App{db: db, key: "admin", owner: "owner", capacity: 10}
+	insertPending(t, a, "persisted-inbox")
+	if _, err := db.Exec(`UPDATE notifications SET channel='in_app',recipient='u',subject='s',message='m' WHERE id='persisted-inbox'`); err != nil {
+		t.Fatal(err)
+	}
+	n, token, ok, err := a.claim(context.Background())
+	if err != nil || !ok {
+		t.Fatalf("claim=%v err=%v", ok, err)
+	}
+	if done, err := a.processClaim(context.Background(), n, token, func(context.Context) error { return nil }); err != nil || !done {
+		t.Fatalf("process=%v err=%v", done, err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = open()
+	defer db.Close()
+	var count int
+	if err = db.QueryRow(`SELECT count(*) FROM inbox WHERE id='persisted-inbox' AND message='m'`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("persisted inbox count=%d err=%v", count, err)
+	}
+}
+
+func TestWorkerDeliversInAppNotificationToInbox(t *testing.T) {
+	a := testApp(t)
+	insertPending(t, a, "worker-inbox")
+	if _, err := a.db.Exec(`UPDATE notifications SET channel='in_app',recipient='synthetic-user',subject='hello',message='worker delivery' WHERE id='worker-inbox'`); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); a.worker(ctx) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		var status string
+		if err := a.db.QueryRow(`SELECT status FROM notifications WHERE id='worker-inbox'`).Scan(&status); err == nil && status == "delivered" {
+			var count int
+			if err = a.db.QueryRow(`SELECT count(*) FROM inbox WHERE notification_id='worker-inbox' AND message='worker delivery'`).Scan(&count); err != nil || count != 1 {
+				cancel()
+				<-done
+				t.Fatalf("inbox rows=%d err=%v", count, err)
+			}
+			cancel()
+			<-done
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	t.Fatal("worker did not persist in-app inbox delivery")
+}
+
+func TestInAppClaimCommitsInboxAndDeliveryAtomically(t *testing.T) {
+	a := testApp(t)
+	insertPending(t, a, "inbox-job")
+	_, err := a.db.Exec(`UPDATE notifications SET channel='in_app',recipient='synthetic-user',subject='hello',message='world' WHERE id='inbox-job'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, token, ok, err := a.claim(context.Background())
+	if err != nil || !ok {
+		t.Fatalf("claim ok=%v err=%v", ok, err)
+	}
+	completed, err := a.processClaim(context.Background(), n, token, func(context.Context) error { return nil })
+	if err != nil || !completed {
+		t.Fatalf("process completed=%v err=%v", completed, err)
+	}
+	var status, recipient, subject, message string
+	if err := a.db.QueryRow(`SELECT n.status,i.recipient,i.subject,i.message FROM notifications n JOIN inbox i ON i.notification_id=n.id WHERE n.id=?`, n.ID).Scan(&status, &recipient, &subject, &message); err != nil {
+		t.Fatal(err)
+	}
+	if status != "delivered" || recipient != "synthetic-user" || subject != "hello" || message != "world" {
+		t.Fatalf("unexpected committed delivery %q %q %q %q", status, recipient, subject, message)
+	}
+	completed, err = a.completeInAppClaim(context.Background(), n, token)
+	if err == nil || completed {
+		t.Fatal("stale claim must not commit delivery")
+	}
+	var count int
+	if err := a.db.QueryRow(`SELECT count(*) FROM inbox WHERE notification_id=?`, n.ID).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("inbox rows=%d err=%v", count, err)
+	}
+}
+
+func TestSMTPAdapterHonorsContextTimeout(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan struct{})
+	go func() {
+		conn, e := ln.Accept()
+		if e != nil {
+			return
+		}
+		defer conn.Close()
+		close(accepted)
+		time.Sleep(200 * time.Millisecond)
+	}()
+	adapter := smtpAdapter{config: SMTPConfig{Address: ln.Addr().String(), Host: "localhost", From: "sender@example.test", TLSMode: "disabled", Timeout: 30 * time.Millisecond}}
+	started := time.Now()
+	err = adapter.Deliver(context.Background(), Notification{ID: "timeout", Recipient: "recipient@example.test", Subject: "synthetic", Message: "synthetic"})
+	if err == nil || time.Since(started) > 150*time.Millisecond {
+		t.Fatalf("SMTP timeout err=%v duration=%s", err, time.Since(started))
+	}
+	<-accepted
+}
+
+func TestSMTPDisabledByDefaultAndRequiredTLSNeverDowngrades(t *testing.T) {
+	a := testApp(t)
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/notifications", strings.NewReader(`{"channel":"smtp","recipient":"user@example.test","subject":"s","message":"m"}`))
+	r.Header.Set("Authorization", "Bearer test-key")
+	w := httptest.NewRecorder()
+	a.handler().ServeHTTP(w, r)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("SMTP disabled status=%d", w.Code)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		conn, e := ln.Accept()
+		if e != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.WriteString(conn, "220 local SMTP\r\n")
+		scanner := bufio.NewScanner(conn)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if strings.HasPrefix(line, "EHLO") {
+				_, _ = io.WriteString(conn, "250 localhost no-starttls\r\n")
+			} else if line == "QUIT" {
+				return
+			} else {
+				_, _ = io.WriteString(conn, "250 ok\r\n")
+			}
+		}
+	}()
+	adapter := smtpAdapter{config: SMTPConfig{Address: ln.Addr().String(), Host: "localhost", From: "sender@example.test", TLSMode: "starttls-required", Timeout: time.Second}}
+	err = adapter.Deliver(context.Background(), Notification{ID: "tls-downgrade", Recipient: "recipient@example.test", Subject: "synthetic", Message: "secret synthetic body"})
+	if err == nil || isRetryable(err) {
+		t.Fatalf("required TLS did not fail permanently: %v", err)
+	}
+	if strings.Contains(err.Error(), "secret synthetic body") {
+		t.Fatalf("error leaked message: %v", err)
+	}
+}
+
+func TestSMTPAdapterDeliversToLocalServerAndClassifiesReplies(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	got := make(chan string, 1)
+	go func() {
+		conn, e := ln.Accept()
+		if e != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.WriteString(conn, "220 localhost ESMTP\r\n")
+		reader := bufio.NewReader(conn)
+		inData := false
+		var data strings.Builder
+		for {
+			line, e := reader.ReadString('\n')
+			if e != nil {
+				return
+			}
+			trim := strings.TrimSpace(line)
+			if inData {
+				if trim == "." {
+					inData = false
+					got <- data.String()
+					data.Reset()
+					_, _ = io.WriteString(conn, "250 queued\r\n")
+				} else {
+					data.WriteString(line)
+				}
+				continue
+			}
+			switch {
+			case strings.HasPrefix(trim, "EHLO"):
+				_, _ = io.WriteString(conn, "250-localhost\r\n250 HELP\r\n")
+			case strings.HasPrefix(trim, "MAIL FROM:"):
+				_, _ = io.WriteString(conn, "250 ok\r\n")
+			case strings.HasPrefix(trim, "RCPT TO:"):
+				_, _ = io.WriteString(conn, "250 ok\r\n")
+			case trim == "DATA":
+				inData = true
+				_, _ = io.WriteString(conn, "354 send\r\n")
+			case trim == "QUIT":
+				_, _ = io.WriteString(conn, "221 bye\r\n")
+				return
+			default:
+				_, _ = io.WriteString(conn, "500 unsupported\r\n")
+			}
+		}
+	}()
+	adapter := smtpAdapter{config: SMTPConfig{Address: ln.Addr().String(), Host: "localhost", From: "sender@example.test", TLSMode: "disabled", Timeout: time.Second}}
+	err = adapter.Deliver(context.Background(), Notification{ID: "smtp-test-id", Recipient: "recipient@example.test", Subject: "Synthetic", Message: "Test body"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case body := <-got:
+		if !strings.Contains(body, "Message-ID: <smtp-test-id@gonotify.local>") || !strings.Contains(body, "Test body") {
+			t.Fatalf("unexpected SMTP DATA %q", body)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("SMTP DATA not received")
+	}
+	if isRetryable(classifySMTP(&textproto.Error{Code: 450, Msg: "temporary"})) != true {
+		t.Fatal("450 should be retryable")
+	}
+	if isRetryable(classifySMTP(&textproto.Error{Code: 550, Msg: "permanent"})) {
+		t.Fatal("550 should be permanent")
+	}
+}
+
+func TestInboxAPIAuthorizedListGetReadAndAnonymousDenied(t *testing.T) {
+	a := testApp(t)
+	a.principals = map[string]string{"recipient-test-token": "u", "other-recipient-token": "another-user"}
+	insertPending(t, a, "inbox-api")
+	_, err := a.db.Exec(`UPDATE notifications SET channel='in_app',recipient='u',subject='s',message='m' WHERE id='inbox-api'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, token, ok, err := a.claim(context.Background())
+	if err != nil || !ok {
+		t.Fatalf("claim: %v %v", ok, err)
+	}
+	if done, err := a.processClaim(context.Background(), n, token, func(context.Context) error { return nil }); err != nil || !done {
+		t.Fatalf("deliver: %v %v", done, err)
+	}
+	request := func(method, path, auth string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, nil)
+		if auth != "" {
+			r.Header.Set("Authorization", auth)
+		}
+		w := httptest.NewRecorder()
+		a.handler().ServeHTTP(w, r)
+		return w
+	}
+	if got := request(http.MethodGet, "/api/v1/inbox", ""); got.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous status=%d", got.Code)
+	}
+	list := request(http.MethodGet, "/api/v1/inbox", "Bearer recipient-test-token")
+	if list.Code != http.StatusOK {
+		t.Fatalf("list status=%d body=%s", list.Code, list.Body.String())
+	}
+	var messages []inboxMessage
+	if err := json.Unmarshal(list.Body.Bytes(), &messages); err != nil || len(messages) != 1 {
+		t.Fatalf("inbox=%v err=%v", messages, err)
+	}
+	item := request(http.MethodGet, "/api/v1/inbox/inbox-api", "Bearer recipient-test-token")
+	if item.Code != http.StatusOK {
+		t.Fatalf("get status=%d", item.Code)
+	}
+	if got := request(http.MethodPost, "/api/v1/inbox/inbox-api/read", "Bearer recipient-test-token"); got.Code != http.StatusNoContent {
+		t.Fatalf("read status=%d", got.Code)
+	}
+	if got := request(http.MethodGet, "/api/v1/inbox/inbox-api", "Bearer other-recipient-token"); got.Code != http.StatusNotFound {
+		t.Fatalf("cross-recipient status=%d", got.Code)
+	}
+	if got := request(http.MethodPost, "/api/v1/inbox/inbox-api/read", "Bearer other-recipient-token"); got.Code != http.StatusNotFound {
+		t.Fatalf("cross-recipient read status=%d", got.Code)
+	}
+	var readAt string
+	if err := a.db.QueryRow(`SELECT read_at FROM inbox WHERE id='inbox-api'`).Scan(&readAt); err != nil || readAt == "" {
+		t.Fatalf("read_at=%q err=%v", readAt, err)
+	}
+}
+
+func TestCreateRejectsInvalidAndOversizedIdempotencyKeys(t *testing.T) {
+	a := testApp(t)
+	for _, key := range []string{"bad key", strings.Repeat("x", 129)} {
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/notifications", strings.NewReader(`{"channel":"simulated","recipient":"u","subject":"s","message":"m"}`))
+		r.Header.Set("Authorization", "Bearer test-key")
+		r.Header.Set("Idempotency-Key", key)
+		w := httptest.NewRecorder()
+		a.handler().ServeHTTP(w, r)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("key length=%d status=%d", len(key), w.Code)
+		}
+	}
+}
+
 func TestCreateRequiresBearerAndRejectsBadInput(t *testing.T) {
 	a := testApp(t)
 	h := a.auth(a.create)
@@ -44,7 +737,7 @@ func TestCreateRequiresBearerAndRejectsBadInput(t *testing.T) {
 		want             int
 	}{
 		{"no auth", "", `{"channel":"simulated","recipient":"u","subject":"s","message":"m"}`, http.StatusUnauthorized},
-		{"unsupported channel", "Bearer test-key", `{"channel":"smtp","recipient":"u","subject":"s","message":"m"}`, http.StatusBadRequest},
+		{"unsupported channel", "Bearer test-key", `{"channel":"unknown","recipient":"u","subject":"s","message":"m"}`, http.StatusBadRequest},
 		{"missing fields", "Bearer test-key", `{"channel":"simulated","recipient":"u"}`, http.StatusBadRequest},
 		{"valid", "Bearer test-key", `{"channel":"simulated","recipient":"u","subject":"s","message":"m"}`, http.StatusAccepted},
 	} {
