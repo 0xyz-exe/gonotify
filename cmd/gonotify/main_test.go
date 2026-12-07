@@ -5,6 +5,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -56,6 +59,22 @@ func TestCreateRequiresBearerAndRejectsBadInput(t *testing.T) {
 				t.Fatalf("status=%d want=%d body=%s", w.Code, tc.want, w.Body.String())
 			}
 		})
+	}
+}
+
+func TestCreateRejectsTrailingJSON(t *testing.T) {
+	a := testApp(t)
+	for _, body := range []string{
+		`{"channel":"simulated","recipient":"u","subject":"s","message":"m"} {}`,
+		`{"channel":"simulated","recipient":"u","subject":"s","message":"m"} trailing`,
+	} {
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/notifications", strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer test-key")
+		w := httptest.NewRecorder()
+		a.auth(a.create)(w, r)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("body=%q status=%d; want 400", body, w.Code)
+		}
 	}
 }
 
@@ -278,9 +297,153 @@ func TestServerProcessLeaseRecoveryAndStaleCompletion(t *testing.T) {
 	}
 }
 
+func TestFullServerSharedDatabaseRecovery(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "servers.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; CREATE TABLE notifications (id TEXT PRIMARY KEY, channel TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, message TEXT NOT NULL, priority TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL, lease_owner TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT ''); CREATE TABLE deliveries (id INTEGER PRIMARY KEY)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var servers []*exec.Cmd
+	t.Cleanup(func() {
+		for _, server := range servers {
+			if server.Process != nil && server.ProcessState == nil {
+				_ = server.Process.Kill()
+			}
+			_ = server.Wait()
+		}
+	})
+	start := func() (*exec.Cmd, string) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := ln.Addr().String()
+		ln.Close()
+		cmd := exec.Command(os.Args[0], "-test.run=^TestServerProcessHelper$")
+		cmd.Env = append(os.Environ(), "GONOTIFY_SERVER_HELPER=serve", "GONOTIFY_SERVER_DB="+path, "GONOTIFY_SERVER_ADDR="+addr)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		servers = append(servers, cmd)
+		client := &http.Client{Timeout: 100 * time.Millisecond}
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			resp, err := client.Get("http://" + addr + "/healthz")
+			if err == nil {
+				resp.Body.Close()
+				return cmd, addr
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatal("server did not become healthy")
+		return nil, ""
+	}
+	first, addr := start()
+	client := &http.Client{Timeout: 2 * time.Second}
+	payload := `{"channel":"simulated","recipient":"integration","subject":"restart","message":"test"}`
+	req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/api/v1/notifications", strings.NewReader(payload))
+	req.Header.Set("Authorization", "Bearer integration-test-key")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusAccepted {
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("enqueue status=%d body=%s", resp.StatusCode, b)
+	}
+	resp.Body.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	var status string
+	for time.Now().Before(deadline) {
+		db, _ = sql.Open("sqlite", path)
+		_ = db.QueryRow(`SELECT status FROM notifications`).Scan(&status)
+		db.Close()
+		if status == "processing" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if status != "processing" {
+		t.Fatalf("job status=%q; want processing", status)
+	}
+	second, _ := start()
+	time.Sleep(450 * time.Millisecond)
+	db, _ = sql.Open("sqlite", path)
+	var deliveries int
+	_ = db.QueryRow(`SELECT count(*) FROM deliveries`).Scan(&deliveries)
+	db.Close()
+	if deliveries != 0 {
+		t.Fatalf("second server duplicated valid leased work; deliveries=%d", deliveries)
+	}
+	_ = first.Process.Kill()
+	_ = first.Wait()
+	defer func() { _ = second.Process.Kill(); _ = second.Wait() }()
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		db, _ = sql.Open("sqlite", path)
+		_ = db.QueryRow(`SELECT count(*) FROM deliveries`).Scan(&deliveries)
+		_ = db.QueryRow(`SELECT status FROM notifications`).Scan(&status)
+		db.Close()
+		if status == "delivered" {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if status != "delivered" || deliveries != 1 {
+		t.Fatalf("after restart status=%q deliveries=%d; want delivered/1", status, deliveries)
+	}
+}
+
 func TestServerProcessHelper(t *testing.T) {
 	mode := os.Getenv("GONOTIFY_SERVER_HELPER")
 	if mode == "" {
+		return
+	}
+	if mode == "serve" {
+		db, err := sql.Open("sqlite", os.Getenv("GONOTIFY_SERVER_DB"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		db.SetMaxOpenConns(1)
+		_, err = db.Exec(`PRAGMA busy_timeout=5000`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		a := &App{db: db, key: "integration-test-key", owner: fmt.Sprintf("server-%d", os.Getpid()), capacity: 1000, subs: make(map[chan Notification]struct{}), log: slog.New(slog.NewTextHandler(io.Discard, nil)), leaseDuration: 300 * time.Millisecond, jobTimeout: 10 * time.Second}
+		if err = a.recoverClaims(ctx); err != nil {
+			t.Fatal(err)
+		}
+		a.deliver = func(ctx context.Context, n Notification) error {
+			timer := time.NewTimer(1200 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+				_, err := db.ExecContext(ctx, `INSERT INTO deliveries DEFAULT VALUES`)
+				return err
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		for i := 0; i < 2; i++ {
+			go a.worker(ctx)
+		}
+		server := &http.Server{Addr: os.Getenv("GONOTIFY_SERVER_ADDR"), Handler: a.handler()}
+		if err = server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			t.Fatal(err)
+		}
 		return
 	}
 	db, err := sql.Open("sqlite", os.Getenv("GONOTIFY_SERVER_DB"))
@@ -514,6 +677,14 @@ func TestPendingJobSurvivesDatabaseReopen(t *testing.T) {
 	}
 	if n.ID != "durable-pending" {
 		t.Fatalf("recovered id=%q", n.ID)
+	}
+}
+
+func TestLeaseTimestampSortsChronologically(t *testing.T) {
+	earlier := leaseTimestamp(time.Date(2026, time.December, 7, 10, 0, 0, 100, time.UTC))
+	later := leaseTimestamp(time.Date(2026, time.December, 7, 10, 0, 0, 900, time.UTC))
+	if !(earlier < later) {
+		t.Fatalf("timestamps not lexically chronological: %q >= %q", earlier, later)
 	}
 }
 

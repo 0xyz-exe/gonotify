@@ -47,6 +47,7 @@ type App struct {
 	capacity      int
 	leaseDuration time.Duration
 	jobTimeout    time.Duration
+	deliver       func(context.Context, Notification) error
 	sessions      map[string]time.Time
 }
 
@@ -115,6 +116,21 @@ func main() {
 	for i := 0; i < 4; i++ {
 		go a.worker(ctx)
 	}
+	srv := &http.Server{Addr: "127.0.0.1:8080", Handler: a.handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 0, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 1 << 20}
+	go func() {
+		<-ctx.Done()
+		c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(c)
+	}()
+	a.log.Info("GoNotify listening", "addr", srv.Addr)
+	if err = srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		a.log.Error("server failed", "error", err)
+		os.Exit(1)
+	}
+}
+
+func (a *App) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK); io.WriteString(w, "ok\n") })
 	mux.HandleFunc("GET /app.js", func(w http.ResponseWriter, r *http.Request) {
@@ -131,18 +147,7 @@ func main() {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write(b)
 	})
-	srv := &http.Server{Addr: "127.0.0.1:8080", Handler: secureHeaders(mux), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 0, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 1 << 20}
-	go func() {
-		<-ctx.Done()
-		c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(c)
-	}()
-	a.log.Info("GoNotify listening", "addr", srv.Addr)
-	if err = srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		a.log.Error("server failed", "error", err)
-		os.Exit(1)
-	}
+	return secureHeaders(mux)
 }
 
 func (a *App) createBrowserSession(w http.ResponseWriter, r *http.Request) {
@@ -211,6 +216,11 @@ func (a *App) create(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid JSON", 400)
 		return
 	}
+	var trailing any
+	if err := d.Decode(&trailing); err != io.EOF {
+		http.Error(w, "invalid JSON", 400)
+		return
+	}
 	if n.Channel != "in_app" && n.Channel != "simulated" {
 		http.Error(w, "unsupported channel", 400)
 		return
@@ -274,9 +284,11 @@ func (a *App) list(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(out)
 }
+func leaseTimestamp(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05.000000000Z") }
+
 func (a *App) recoverClaims(ctx context.Context) error {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, err := a.db.ExecContext(ctx, `UPDATE notifications SET status='pending', lease_owner='', lease_until='' WHERE status='processing' AND lease_until<=?`, now)
+	now := leaseTimestamp(time.Now())
+	_, err := a.db.ExecContext(ctx, `UPDATE notifications SET status='pending', lease_owner='', lease_until='' WHERE status='processing' AND julianday(lease_until)<=julianday(?)`, now)
 	return err
 }
 
@@ -285,7 +297,7 @@ func (a *App) renewClaim(ctx context.Context, id, token string) (bool, error) {
 	if duration <= 0 {
 		duration = time.Minute
 	}
-	lease := time.Now().UTC().Add(duration).Format(time.RFC3339Nano)
+	lease := leaseTimestamp(time.Now().Add(duration))
 	res, err := a.db.ExecContext(ctx, `UPDATE notifications SET lease_until=? WHERE id=? AND status='processing' AND lease_owner=?`, lease, id, token)
 	if err != nil {
 		return false, err
@@ -377,7 +389,7 @@ func (a *App) claim(ctx context.Context) (Notification, string, bool, error) {
 	if duration <= 0 {
 		duration = time.Minute
 	}
-	lease := time.Now().UTC().Add(duration).Format(time.RFC3339Nano)
+	lease := leaseTimestamp(time.Now().Add(duration))
 	res, err := tx.ExecContext(ctx, `UPDATE notifications SET status='processing',lease_owner=?,lease_until=? WHERE id=(SELECT id FROM notifications WHERE status='pending' ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END,created_at LIMIT 1) AND status='pending'`, token, lease)
 	if err != nil {
 		return Notification{}, "", false, err
@@ -424,7 +436,11 @@ func (a *App) worker(ctx context.Context) {
 				continue
 			}
 			// Simulation is immediate; adapters can use the bounded context and renewed lease.
-			completed, err := a.processClaim(ctx, n, token, func(context.Context) error { return nil })
+			deliver := a.deliver
+			if deliver == nil {
+				deliver = func(context.Context, Notification) error { return nil }
+			}
+			completed, err := a.processClaim(ctx, n, token, func(workCtx context.Context) error { return deliver(workCtx, n) })
 			if err != nil {
 				a.log.Error("processing failed", "id", n.ID, "error", err)
 				continue
