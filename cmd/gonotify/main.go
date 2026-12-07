@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"database/sql"
 	"embed"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -27,14 +28,32 @@ import (
 var assets embed.FS
 
 type Notification struct {
-	ID        string    `json:"id"`
-	Channel   string    `json:"channel"`
-	Recipient string    `json:"recipient"`
-	Subject   string    `json:"subject"`
-	Message   string    `json:"message"`
-	Priority  string    `json:"priority"`
-	Status    string    `json:"status"`
-	CreatedAt time.Time `json:"created_at"`
+	ID          string    `json:"id"`
+	Channel     string    `json:"channel"`
+	Recipient   string    `json:"recipient"`
+	Subject     string    `json:"subject"`
+	Message     string    `json:"message"`
+	Priority    string    `json:"priority"`
+	Status      string    `json:"status"`
+	CreatedAt   time.Time `json:"created_at"`
+	Attempts    int       `json:"attempts"`
+	MaxAttempts int       `json:"max_attempts"`
+}
+
+type DeliveryError struct {
+	Err       error
+	Retryable bool
+}
+
+func (e DeliveryError) Error() string { return e.Err.Error() }
+func (e DeliveryError) Unwrap() error { return e.Err }
+
+var errTransient = DeliveryError{Err: errors.New("transient delivery failure"), Retryable: true}
+var errPermanent = DeliveryError{Err: errors.New("permanent delivery failure"), Retryable: false}
+
+func isRetryable(err error) bool {
+	var failure DeliveryError
+	return errors.As(err, &failure) && failure.Retryable
 }
 
 type App struct {
@@ -47,8 +66,74 @@ type App struct {
 	capacity      int
 	leaseDuration time.Duration
 	jobTimeout    time.Duration
+	retryBase     time.Duration
+	retryMaxDelay time.Duration
+	maxAttempts   int
+	now           func() time.Time
+	retrySample   func() float64
 	deliver       func(context.Context, Notification) error
 	sessions      map[string]time.Time
+}
+
+func migrationNow(a *App) time.Time {
+	if a.now != nil {
+		return a.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func migrate(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(`CREATE TABLE IF NOT EXISTS notifications (id TEXT PRIMARY KEY, channel TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, message TEXT NOT NULL, priority TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL, lease_owner TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT '')`); err != nil {
+		return err
+	}
+	columns := map[string]string{"lease_owner": "TEXT NOT NULL DEFAULT ''", "lease_until": "TEXT NOT NULL DEFAULT ''", "attempts": "INTEGER NOT NULL DEFAULT 0", "max_attempts": "INTEGER NOT NULL DEFAULT 5", "next_attempt_at": "TEXT NOT NULL DEFAULT ''", "last_error": "TEXT NOT NULL DEFAULT ''"}
+	rows, err := tx.Query(`PRAGMA table_info(notifications)`)
+	if err != nil {
+		return err
+	}
+	existing := map[string]bool{}
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, typ string
+		var def any
+		if err = rows.Scan(&cid, &name, &typ, &notnull, &def, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		existing[name] = true
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err = rows.Close(); err != nil {
+		return err
+	}
+	for name, spec := range columns {
+		if !existing[name] {
+			if _, err = tx.Exec(`ALTER TABLE notifications ADD COLUMN ` + name + ` ` + spec); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err = tx.Exec(`CREATE INDEX IF NOT EXISTS notifications_due ON notifications(status,next_attempt_at,created_at)`); err != nil {
+		return err
+	}
+	var version int
+	if err = tx.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return err
+	}
+	if version < 1 {
+		if _, err = tx.Exec(`PRAGMA user_version=1`); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func main() {
@@ -72,34 +157,18 @@ func main() {
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	if _, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS notifications (id TEXT PRIMARY KEY, channel TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, message TEXT NOT NULL, priority TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL, lease_owner TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT ''); CREATE INDEX IF NOT EXISTS notifications_status_created ON notifications(status, created_at);`); err != nil {
+	if _, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000`); err != nil {
 		panic(err)
 	}
-	for _, column := range []string{"lease_owner TEXT NOT NULL DEFAULT ''", "lease_until TEXT NOT NULL DEFAULT ''"} {
-		name := strings.Fields(column)[0]
-		rows, e := db.Query(`PRAGMA table_info(notifications)`)
-		if e != nil {
-			panic(e)
-		}
-		found := false
-		for rows.Next() {
-			var cid int
-			var n, typ string
-			var notnull, pk int
-			var def any
-			if e = rows.Scan(&cid, &n, &typ, &notnull, &def, &pk); e != nil {
-				rows.Close()
-				panic(e)
-			}
-			if n == name {
-				found = true
-			}
-		}
-		rows.Close()
-		if !found {
-			if _, e = db.Exec(`ALTER TABLE notifications ADD COLUMN ` + column); e != nil {
-				panic(e)
-			}
+	if err = migrate(db); err != nil {
+		panic(err)
+	}
+	if _, err = db.Exec(`CREATE INDEX IF NOT EXISTS notifications_status_created ON notifications(status, created_at)`); err != nil {
+		panic(err)
+	}
+	for _, q := range []string{`UPDATE notifications SET status='pending' WHERE status='retry_scheduled' AND next_attempt_at=''`, `UPDATE notifications SET max_attempts=5 WHERE max_attempts<=0`} {
+		if _, err = db.Exec(q); err != nil {
+			panic(err)
 		}
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -243,8 +312,12 @@ func (a *App) create(w http.ResponseWriter, r *http.Request) {
 	}
 	n.ID = hex.EncodeToString(id)
 	n.Status = "pending"
-	n.CreatedAt = time.Now().UTC()
-	res, err := a.db.ExecContext(r.Context(), `INSERT INTO notifications(id,channel,recipient,subject,message,priority,status,created_at) SELECT ?,?,?,?,?,?,?,? WHERE (SELECT count(*) FROM notifications WHERE status IN ('pending','processing')) < ?`, n.ID, n.Channel, n.Recipient, n.Subject, n.Message, n.Priority, n.Status, n.CreatedAt.Format(time.RFC3339Nano), a.capacity)
+	n.CreatedAt = migrationNow(a)
+	n.MaxAttempts = a.maxAttempts
+	if n.MaxAttempts <= 0 {
+		n.MaxAttempts = 5
+	}
+	res, err := a.db.ExecContext(r.Context(), `INSERT INTO notifications(id,channel,recipient,subject,message,priority,status,created_at,max_attempts) SELECT ?,?,?,?,?,?,?,?,? WHERE (SELECT count(*) FROM notifications WHERE status IN ('pending','processing','retry_scheduled')) < ?`, n.ID, n.Channel, n.Recipient, n.Subject, n.Message, n.Priority, n.Status, n.CreatedAt.Format(time.RFC3339Nano), n.MaxAttempts, a.capacity)
 	if err != nil {
 		http.Error(w, "persistence failure", 500)
 		return
@@ -304,6 +377,34 @@ func (a *App) renewClaim(ctx context.Context, id, token string) (bool, error) {
 	}
 	n, err := res.RowsAffected()
 	return n == 1, err
+}
+
+func retryDelay(attempt int, base, ceiling time.Duration, sample float64) time.Duration {
+	if attempt < 1 || base <= 0 || ceiling <= 0 {
+		return 0
+	}
+	delay := base
+	for i := 1; i < attempt && delay < ceiling; i++ {
+		if delay > ceiling/2 {
+			delay = ceiling
+			break
+		}
+		delay *= 2
+	}
+	if delay > ceiling {
+		delay = ceiling
+	}
+	if sample < 0 {
+		sample = 0
+	}
+	if sample > 1 {
+		sample = 1
+	}
+	jittered := float64(delay) * (0.8 + 0.4*sample)
+	if jittered >= float64(ceiling) {
+		return ceiling
+	}
+	return time.Duration(jittered)
 }
 
 func (a *App) completeClaim(ctx context.Context, id, token string) (bool, error) {
@@ -374,6 +475,77 @@ func (a *App) processClaim(ctx context.Context, n Notification, token string, de
 	return a.completeClaim(ctx, n.ID, token)
 }
 
+func (a *App) failClaim(ctx context.Context, n Notification, token string, cause error) (bool, error) {
+	maxAttempts := a.maxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = 5
+	}
+	if n.MaxAttempts > 0 {
+		maxAttempts = n.MaxAttempts
+	}
+	if !isRetryable(cause) || n.Attempts >= maxAttempts {
+		res, err := a.db.ExecContext(ctx, `UPDATE notifications SET status='failed',lease_owner='',lease_until='',next_attempt_at='',last_error=? WHERE id=? AND status='processing' AND lease_owner=?`, failureSummary(cause), n.ID, token)
+		if err != nil {
+			return false, err
+		}
+		count, err := res.RowsAffected()
+		if err != nil {
+			return false, err
+		}
+		if count != 1 {
+			return false, errors.New("claim token rejected")
+		}
+		return true, nil
+	}
+	base, ceiling := a.retryBase, a.retryMaxDelay
+	if base <= 0 {
+		base = time.Second
+	}
+	if ceiling <= 0 {
+		ceiling = time.Hour
+	}
+	sample := .5
+	if a.retrySample != nil {
+		sample = a.retrySample()
+	} else {
+		var b [8]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			return false, err
+		}
+		sample = float64(binary.LittleEndian.Uint64(b[:])>>11) / float64(uint64(1)<<53)
+	}
+	due := leaseTimestamp(migrationNow(a).Add(retryDelay(n.Attempts, base, ceiling, sample)))
+	res, err := a.db.ExecContext(ctx, `UPDATE notifications SET status='retry_scheduled',lease_owner='',lease_until='',next_attempt_at=?,last_error=? WHERE id=? AND status='processing' AND lease_owner=?`, due, failureSummary(cause), n.ID, token)
+	if err != nil {
+		return false, err
+	}
+	count, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if count != 1 {
+		return false, errors.New("claim token rejected")
+	}
+	return false, nil
+}
+
+func failureSummary(err error) string {
+	var failure DeliveryError
+	if errors.As(err, &failure) && failure.Err != nil {
+		err = failure.Err
+	}
+	s := strings.Map(func(r rune) rune {
+		if r < 32 || r == 127 {
+			return ' '
+		}
+		return r
+	}, err.Error())
+	if len(s) > 500 {
+		s = s[:500]
+	}
+	return s
+}
+
 func (a *App) claim(ctx context.Context) (Notification, string, bool, error) {
 	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -389,8 +561,10 @@ func (a *App) claim(ctx context.Context) (Notification, string, bool, error) {
 	if duration <= 0 {
 		duration = time.Minute
 	}
-	lease := leaseTimestamp(time.Now().Add(duration))
-	res, err := tx.ExecContext(ctx, `UPDATE notifications SET status='processing',lease_owner=?,lease_until=? WHERE id=(SELECT id FROM notifications WHERE status='pending' ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END,created_at LIMIT 1) AND status='pending'`, token, lease)
+	now := migrationNow(a)
+	lease := leaseTimestamp(now.Add(duration))
+	nowText := leaseTimestamp(now)
+	res, err := tx.ExecContext(ctx, `UPDATE notifications SET status='processing',lease_owner=?,lease_until=?,attempts=attempts+1 WHERE id=(SELECT id FROM notifications WHERE (status='pending' OR (status='retry_scheduled' AND next_attempt_at<=?)) ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END,created_at LIMIT 1) AND (status='pending' OR (status='retry_scheduled' AND next_attempt_at<=?))`, token, lease, nowText, nowText)
 	if err != nil {
 		return Notification{}, "", false, err
 	}
@@ -400,7 +574,7 @@ func (a *App) claim(ctx context.Context) (Notification, string, bool, error) {
 	}
 	var n Notification
 	var created string
-	err = tx.QueryRowContext(ctx, `SELECT id,channel,recipient,subject,message,priority,status,created_at FROM notifications WHERE status='processing' AND lease_owner=?`, token).Scan(&n.ID, &n.Channel, &n.Recipient, &n.Subject, &n.Message, &n.Priority, &n.Status, &created)
+	err = tx.QueryRowContext(ctx, `SELECT id,channel,recipient,subject,message,priority,status,created_at,attempts,max_attempts FROM notifications WHERE status='processing' AND lease_owner=?`, token).Scan(&n.ID, &n.Channel, &n.Recipient, &n.Subject, &n.Message, &n.Priority, &n.Status, &created, &n.Attempts, &n.MaxAttempts)
 	if err != nil {
 		return Notification{}, "", false, err
 	}
@@ -442,7 +616,20 @@ func (a *App) worker(ctx context.Context) {
 			}
 			completed, err := a.processClaim(ctx, n, token, func(workCtx context.Context) error { return deliver(workCtx, n) })
 			if err != nil {
-				a.log.Error("processing failed", "id", n.ID, "error", err)
+				if ctx.Err() != nil {
+					continue
+				}
+				terminal, failErr := a.failClaim(ctx, n, token, err)
+				if failErr != nil {
+					a.log.Error("retry scheduling failed", "id", n.ID, "error", failErr)
+					continue
+				}
+				if terminal {
+					n.Status = "failed"
+				} else {
+					n.Status = "retry_scheduled"
+				}
+				a.publish(n)
 				continue
 			}
 			if completed {

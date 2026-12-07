@@ -30,7 +30,7 @@ func testApp(t *testing.T) *App {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(`CREATE TABLE notifications (id TEXT PRIMARY KEY, channel TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, message TEXT NOT NULL, priority TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, lease_owner TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT '')`); err != nil {
+	if err := migrate(db); err != nil {
 		t.Fatal(err)
 	}
 	return &App{db: db, key: "test-key", owner: "test-owner", capacity: 1000, subs: make(map[chan Notification]struct{})}
@@ -102,6 +102,221 @@ func TestBrowserSessionProtectsSSEWithoutBearerHeader(t *testing.T) {
 	a.sessionAuth(a.events)(stream, req)
 	if got := stream.Header().Get("Content-Type"); got != "text/event-stream" {
 		t.Fatalf("SSE content type=%q", got)
+	}
+}
+
+func TestDurableRetrySchedulesAndClaimsOnlyWhenDue(t *testing.T) {
+	a := testApp(t)
+	a.now = func() time.Time { return time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC) }
+	a.retryBase, a.retryMaxDelay, a.maxAttempts = time.Minute, time.Hour, 3
+	insertPending(t, a, "retry-job")
+	n, token, ok, err := a.claim(context.Background())
+	if err != nil || !ok {
+		t.Fatalf("claim: ok=%v err=%v", ok, err)
+	}
+	if n.Attempts != 1 {
+		t.Fatalf("attempts=%d want=1", n.Attempts)
+	}
+	if done, err := a.failClaim(context.Background(), n, token, errTransient); err != nil || done {
+		t.Fatalf("schedule retry: terminal=%v err=%v", done, err)
+	}
+	var status string
+	var due string
+	if err := a.db.QueryRow(`SELECT status,next_attempt_at FROM notifications WHERE id='retry-job'`).Scan(&status, &due); err != nil {
+		t.Fatal(err)
+	}
+	if status != "retry_scheduled" {
+		t.Fatalf("status=%q", status)
+	}
+	if _, _, ok, err := a.claim(context.Background()); err != nil || ok {
+		t.Fatalf("claimed before due: ok=%v err=%v", ok, err)
+	}
+	a.now = func() time.Time { return time.Date(2026, 12, 7, 12, 2, 0, 0, time.UTC) }
+	n, token, ok, err = a.claim(context.Background())
+	if err != nil || !ok || n.Attempts != 2 {
+		t.Fatalf("due claim: n=%+v ok=%v err=%v", n, ok, err)
+	}
+	if done, err := a.failClaim(context.Background(), n, token, errPermanent); err != nil || !done {
+		t.Fatalf("permanent failure terminal=%v err=%v", done, err)
+	}
+	if err := a.db.QueryRow(`SELECT status FROM notifications WHERE id='retry-job'`).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != "failed" {
+		t.Fatalf("terminal status=%q", status)
+	}
+}
+
+func TestWorkerRetriesDurablyAndProcessesOtherJobs(t *testing.T) {
+	a := testApp(t)
+	var clockMu sync.Mutex
+	clock := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { clockMu.Lock(); defer clockMu.Unlock(); return clock }
+	a.retryBase, a.retryMaxDelay, a.maxAttempts = time.Minute, time.Hour, 3
+	insertPending(t, a, "retry-first")
+	insertPending(t, a, "other-job")
+	var mu sync.Mutex
+	attempts := 0
+	a.deliver = func(_ context.Context, n Notification) error {
+		if n.ID == "retry-first" {
+			mu.Lock()
+			defer mu.Unlock()
+			attempts++
+			if attempts == 1 {
+				return errTransient
+			}
+		}
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go a.worker(ctx)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var retryStatus, otherStatus string
+		_ = a.db.QueryRow(`SELECT status FROM notifications WHERE id='retry-first'`).Scan(&retryStatus)
+		_ = a.db.QueryRow(`SELECT status FROM notifications WHERE id='other-job'`).Scan(&otherStatus)
+		if retryStatus == "retry_scheduled" && otherStatus == "delivered" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var retryStatus, otherStatus string
+	if err := a.db.QueryRow(`SELECT status FROM notifications WHERE id='retry-first'`).Scan(&retryStatus); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.QueryRow(`SELECT status FROM notifications WHERE id='other-job'`).Scan(&otherStatus); err != nil {
+		t.Fatal(err)
+	}
+	if retryStatus != "retry_scheduled" || otherStatus != "delivered" {
+		t.Fatalf("worker not available during backoff: retry=%q other=%q", retryStatus, otherStatus)
+	}
+	clockMu.Lock()
+	clock = clock.Add(2 * time.Minute)
+	clockMu.Unlock()
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		_ = a.db.QueryRow(`SELECT status FROM notifications WHERE id='retry-first'`).Scan(&retryStatus)
+		if retryStatus == "delivered" {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("subsequent delivery did not finish retry; status=%q", retryStatus)
+}
+
+func TestRetryRejectsStaleAndCancelledClaimsAndExhausts(t *testing.T) {
+	a := testApp(t)
+	a.maxAttempts = 1
+	insertPending(t, a, "exhausted")
+	if _, err := a.db.Exec(`UPDATE notifications SET max_attempts=1 WHERE id='exhausted'`); err != nil {
+		t.Fatal(err)
+	}
+	n, token, ok, err := a.claim(context.Background())
+	if err != nil || !ok {
+		t.Fatalf("claim: %v %v", ok, err)
+	}
+	terminal, err := a.failClaim(context.Background(), n, token, errTransient)
+	if err != nil || !terminal {
+		t.Fatalf("exhaustion: terminal=%v err=%v", terminal, err)
+	}
+	var status string
+	if err := a.db.QueryRow(`SELECT status FROM notifications WHERE id='exhausted'`).Scan(&status); err != nil || status != "failed" {
+		t.Fatalf("exhausted status=%q err=%v", status, err)
+	}
+	insertPending(t, a, "cancelled")
+	n, token, ok, err = a.claim(context.Background())
+	if err != nil || !ok {
+		t.Fatalf("claim cancelled candidate: %v %v", ok, err)
+	}
+	if _, err := a.db.Exec(`UPDATE notifications SET status='cancelled' WHERE id='cancelled' AND lease_owner=?`, token); err != nil {
+		t.Fatal(err)
+	}
+	if terminal, err = a.failClaim(context.Background(), n, token, errTransient); err == nil || terminal {
+		t.Fatalf("cancelled job scheduled: terminal=%v err=%v", terminal, err)
+	}
+	if terminal, err = a.failClaim(context.Background(), n, "stale", errTransient); err == nil || terminal {
+		t.Fatalf("stale token accepted: terminal=%v err=%v", terminal, err)
+	}
+	if err := a.db.QueryRow(`SELECT status FROM notifications WHERE id='cancelled'`).Scan(&status); err != nil || status != "cancelled" {
+		t.Fatalf("cancelled status=%q err=%v", status, err)
+	}
+}
+
+func TestRetrySurvivesDatabaseRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "retry-restart.db")
+	open := func() *sql.DB {
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		db.SetMaxOpenConns(1)
+		if err := migrate(db); err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	db := open()
+	a := &App{db: db, owner: "before", retryBase: time.Second, retryMaxDelay: time.Minute, retrySample: func() float64 { return .5 }}
+	insertPending(t, a, "restart-retry")
+	n, token, ok, err := a.claim(context.Background())
+	if err != nil || !ok {
+		t.Fatalf("claim: %v %v", ok, err)
+	}
+	if _, err = a.failClaim(context.Background(), n, token, errTransient); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = open()
+	defer db.Close()
+	a = &App{db: db, owner: "after", now: func() time.Time { return time.Now().Add(time.Hour) }}
+	n, _, ok, err = a.claim(context.Background())
+	if err != nil || !ok || n.ID != "restart-retry" || n.Attempts != 2 {
+		t.Fatalf("restart claim n=%+v ok=%v err=%v", n, ok, err)
+	}
+}
+
+func TestDurableRetryMigrationPreservesExistingRows(t *testing.T) {
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "legacy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, err = db.Exec(`CREATE TABLE notifications (id TEXT PRIMARY KEY, channel TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, message TEXT NOT NULL, priority TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, lease_owner TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT ''); INSERT INTO notifications VALUES ('old','simulated','r','s','m','normal','pending','2026-12-07T00:00:00Z','','')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := db.QueryRow(`SELECT count(*) FROM notifications WHERE id='old'`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("legacy row count=%d err=%v", count, err)
+	}
+	if err := migrate(db); err != nil {
+		t.Fatalf("repeat migration: %v", err)
+	}
+}
+
+func TestRetryDelayUsesCappedExponentialAndBoundedJitter(t *testing.T) {
+	for _, tc := range []struct {
+		attempt int
+		sample  float64
+		want    time.Duration
+	}{
+		{1, .5, time.Second}, {2, 0, 1600 * time.Millisecond}, {3, 1, 4800 * time.Millisecond}, {1000, .5, 10 * time.Second},
+	} {
+		if got := retryDelay(tc.attempt, time.Second, 10*time.Second, tc.sample); got != tc.want {
+			t.Errorf("attempt %d sample %v: got %s want %s", tc.attempt, tc.sample, got, tc.want)
+		}
+	}
+	if retryDelay(0, time.Second, time.Minute, .5) != 0 || retryDelay(1, 0, time.Minute, .5) != 0 {
+		t.Fatal("invalid input should return zero")
+	}
+	if got := retryDelay(1, time.Duration(1<<63-1), time.Duration(1<<63-1), 1); got != time.Duration(1<<63-1) {
+		t.Fatalf("maximum duration jitter overflowed: got %s", got)
 	}
 }
 
@@ -208,6 +423,9 @@ func TestSQLiteQueueAcrossProcesses(t *testing.T) {
 	if _, err := db.Exec(`PRAGMA busy_timeout=5000; CREATE TABLE notifications (id TEXT PRIMARY KEY, channel TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, message TEXT NOT NULL, priority TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, lease_owner TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT '')`); err != nil {
 		t.Fatal(err)
 	}
+	if err = migrate(db); err != nil {
+		t.Fatal(err)
+	}
 	setup := &App{db: db}
 	for i := 0; i < 40; i++ {
 		insertPending(t, setup, fmt.Sprintf("process-job-%02d", i))
@@ -305,6 +523,9 @@ func TestFullServerSharedDatabaseRecovery(t *testing.T) {
 	}
 	_, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; CREATE TABLE notifications (id TEXT PRIMARY KEY, channel TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, message TEXT NOT NULL, priority TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL, lease_owner TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT ''); CREATE TABLE deliveries (id INTEGER PRIMARY KEY)`)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err = migrate(db); err != nil {
 		t.Fatal(err)
 	}
 	if err = db.Close(); err != nil {
@@ -455,6 +676,9 @@ func TestServerProcessHelper(t *testing.T) {
 	if _, err = db.Exec(`PRAGMA busy_timeout=5000`); err != nil {
 		t.Fatal(err)
 	}
+	if err = migrate(db); err != nil {
+		t.Fatal(err)
+	}
 	a := &App{db: db, owner: "process-owner", leaseDuration: 200 * time.Millisecond}
 	if mode == "hold" {
 		n, token, ok, err := a.claim(context.Background())
@@ -500,7 +724,10 @@ func TestQueueCapacityAcrossProcesses(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(`PRAGMA busy_timeout=5000; CREATE TABLE notifications (id TEXT PRIMARY KEY, channel TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, message TEXT NOT NULL, priority TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, lease_owner TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT '')`); err != nil {
+	if _, err = db.Exec(`PRAGMA busy_timeout=5000; CREATE TABLE notifications (id TEXT PRIMARY KEY, channel TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, message TEXT NOT NULL, priority TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, lease_owner TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT '')`); err != nil {
+		t.Fatal(err)
+	}
+	if err = migrate(db); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Close(); err != nil {
@@ -559,6 +786,9 @@ func TestQueueProcessHelper(t *testing.T) {
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 	if _, err = db.Exec(`PRAGMA busy_timeout=5000`); err != nil {
+		t.Fatal(err)
+	}
+	if err = migrate(db); err != nil {
 		t.Fatal(err)
 	}
 	a := &App{db: db, key: "test-key", owner: os.Getenv("GONOTIFY_QUEUE_OWNER"), capacity: 5}
@@ -655,6 +885,9 @@ func TestPendingJobSurvivesDatabaseReopen(t *testing.T) {
 	}
 	db := open()
 	if _, err := db.Exec(`CREATE TABLE notifications (id TEXT PRIMARY KEY, channel TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, message TEXT NOT NULL, priority TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, lease_owner TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT '')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate(db); err != nil {
 		t.Fatal(err)
 	}
 	a := &App{db: db, owner: "before-restart", capacity: 10}

@@ -16,7 +16,8 @@
 ## Not done / not verified
 - [ ] Correct HTTP route/static JS wiring, secure request processing, durable capacity/backpressure.
 - [ ] Tests: unit, integration, concurrency, race detector, fuzz, security regression, coverage.
-- [ ] Production-grade persistent queue, state machine, retries, leases/fencing, DLQ, idempotency, audit.
+- [ ] Production-grade persistent queue, lifecycle, DLQ, idempotency, audit.
+- [x] Durable retry milestone (local): versioned SQLite schema extension persists attempts, max attempts, due time, sanitized failure detail; worker schedules token-fenced transient retries, claims only due jobs, terminalizes permanent/exhausted failures. Legacy rows preserved; repeated migration is safe. Integration tests cover worker availability during backoff, due gating, restart persistence, success after retry, permanent failure, exhaustion, cancelled/stale token rejection. Local Windows/amd64 tests, vet, build, module verification and diff check passed; publication/CI pending.
 - [ ] Full API/auth/session/CSRF/scopes/rate limiting/recipient authorization.
 - [ ] In-app inbox, simulated adapter semantics, SMTP.
 - [ ] SSE auth, IDs/replay, limits, slow-consumer tests, lifecycle leak checks.
