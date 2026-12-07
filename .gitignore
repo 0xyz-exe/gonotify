@@ -1,0 +1,11 @@
+/data/
+*.db
+*.db-shm
+*.db-wal
+*.exe
+coverage.out
+.env
+.env.*
+!.env.example
+playwright-report/
+test-results/

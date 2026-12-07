@@ -1,0 +1,571 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"database/sql"
+	_ "modernc.org/sqlite"
+)
+
+func testApp(t *testing.T) *App {
+	t.Helper()
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`CREATE TABLE notifications (id TEXT PRIMARY KEY, channel TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, message TEXT NOT NULL, priority TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, lease_owner TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT '')`); err != nil {
+		t.Fatal(err)
+	}
+	return &App{db: db, key: "test-key", owner: "test-owner", capacity: 1000, subs: make(map[chan Notification]struct{})}
+}
+
+func TestCreateRequiresBearerAndRejectsBadInput(t *testing.T) {
+	a := testApp(t)
+	h := a.auth(a.create)
+	for _, tc := range []struct {
+		name, auth, body string
+		want             int
+	}{
+		{"no auth", "", `{"channel":"simulated","recipient":"u","subject":"s","message":"m"}`, http.StatusUnauthorized},
+		{"unsupported channel", "Bearer test-key", `{"channel":"smtp","recipient":"u","subject":"s","message":"m"}`, http.StatusBadRequest},
+		{"missing fields", "Bearer test-key", `{"channel":"simulated","recipient":"u"}`, http.StatusBadRequest},
+		{"valid", "Bearer test-key", `{"channel":"simulated","recipient":"u","subject":"s","message":"m"}`, http.StatusAccepted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, "/api/v1/notifications", strings.NewReader(tc.body))
+			if tc.auth != "" {
+				r.Header.Set("Authorization", tc.auth)
+			}
+			w := httptest.NewRecorder()
+			h(w, r)
+			if w.Code != tc.want {
+				t.Fatalf("status=%d want=%d body=%s", w.Code, tc.want, w.Body.String())
+			}
+		})
+	}
+}
+
+func TestBrowserSessionProtectsSSEWithoutBearerHeader(t *testing.T) {
+	a := testApp(t)
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/session", nil)
+	r.Header.Set("Authorization", "Bearer test-key")
+	a.auth(a.createBrowserSession)(w, r)
+	cookies := w.Result().Cookies()
+	if len(cookies) != 1 || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode {
+		t.Fatalf("unsafe or missing session cookie: %#v", cookies)
+	}
+	without := httptest.NewRecorder()
+	a.sessionAuth(a.events)(without, httptest.NewRequest(http.MethodGet, "/api/v1/events", nil))
+	if without.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated SSE status=%d", without.Code)
+	}
+	stream := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/events", nil)
+	req.AddCookie(cookies[0])
+	ctx, cancel := context.WithCancel(req.Context())
+	req = req.WithContext(ctx)
+	cancel()
+	a.sessionAuth(a.events)(stream, req)
+	if got := stream.Header().Get("Content-Type"); got != "text/event-stream" {
+		t.Fatalf("SSE content type=%q", got)
+	}
+}
+
+func TestQueueRejectsAtCapacityWithoutPersisting(t *testing.T) {
+	a := testApp(t)
+	a.capacity = 1
+	h := a.auth(a.create)
+	body := `{"channel":"simulated","recipient":"u","subject":"s","message":"m"}`
+	for i, want := range []int{http.StatusAccepted, http.StatusServiceUnavailable} {
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/notifications", strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer test-key")
+		w := httptest.NewRecorder()
+		h(w, r)
+		if w.Code != want {
+			t.Fatalf("request %d status=%d want=%d", i, w.Code, want)
+		}
+	}
+	var count int
+	if err := a.db.QueryRow(`SELECT count(*) FROM notifications`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("persisted count=%d want=1", count)
+	}
+}
+
+func TestConcurrentQueueAdmissionNeverPersistsBeyondCapacity(t *testing.T) {
+	a := testApp(t)
+	a.capacity = 1
+	body := `{"channel":"simulated","recipient":"u","subject":"s","message":"m"}`
+	var wg sync.WaitGroup
+	codes := make(chan int, 16)
+	for i := 0; i < cap(codes); i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := httptest.NewRequest(http.MethodPost, "/api/v1/notifications", strings.NewReader(body))
+			r.Header.Set("Authorization", "Bearer test-key")
+			w := httptest.NewRecorder()
+			a.auth(a.create)(w, r)
+			codes <- w.Code
+		}()
+	}
+	wg.Wait()
+	close(codes)
+	accepted, rejected := 0, 0
+	for code := range codes {
+		switch code {
+		case http.StatusAccepted:
+			accepted++
+		case http.StatusServiceUnavailable:
+			rejected++
+		default:
+			t.Fatalf("unexpected status %d", code)
+		}
+	}
+	if accepted != 1 || rejected != 15 {
+		t.Fatalf("accepted=%d rejected=%d; want 1 and 15", accepted, rejected)
+	}
+	var count int
+	if err := a.db.QueryRow(`SELECT count(*) FROM notifications`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("persisted=%d; capacity=1", count)
+	}
+}
+
+func TestClaimIsAtomicAndCompletionFenced(t *testing.T) {
+	a := testApp(t)
+	insertPending(t, a, "job-1")
+	first, token, ok, err := a.claim(context.Background())
+	if err != nil || !ok {
+		t.Fatalf("claim first: ok=%v err=%v", ok, err)
+	}
+	if _, _, ok, err = a.claim(context.Background()); err != nil || ok {
+		t.Fatalf("duplicate claim: ok=%v err=%v", ok, err)
+	}
+	res, err := a.db.Exec(`UPDATE notifications SET status='delivered' WHERE id=? AND status='processing' AND lease_owner=?`, first.ID, "stale-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed, _ := res.RowsAffected()
+	if changed != 0 {
+		t.Fatalf("stale claim updated %d rows", changed)
+	}
+	res, err = a.db.Exec(`UPDATE notifications SET status='delivered' WHERE id=? AND status='processing' AND lease_owner=?`, first.ID, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed, _ = res.RowsAffected()
+	if changed != 1 {
+		t.Fatalf("active claim updated %d rows", changed)
+	}
+}
+
+func TestSQLiteQueueAcrossProcesses(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "multi-process.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`PRAGMA busy_timeout=5000; CREATE TABLE notifications (id TEXT PRIMARY KEY, channel TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, message TEXT NOT NULL, priority TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, lease_owner TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT '')`); err != nil {
+		t.Fatal(err)
+	}
+	setup := &App{db: db}
+	for i := 0; i < 40; i++ {
+		insertPending(t, setup, fmt.Sprintf("process-job-%02d", i))
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	outputs := runQueueChildren(t, path, "claim", 2)
+	seen := make(map[string]bool)
+	for _, output := range outputs {
+		for _, line := range strings.Split(output, "\n") {
+			if strings.HasPrefix(line, "CLAIMED:") {
+				id := strings.TrimPrefix(line, "CLAIMED:")
+				if seen[id] {
+					t.Fatalf("duplicate cross-process claim %q", id)
+				}
+				seen[id] = true
+			}
+		}
+	}
+	if len(seen) != 40 {
+		t.Fatalf("unique claimed=%d; want 40", len(seen))
+	}
+}
+
+func TestServerProcessLeaseRecoveryAndStaleCompletion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "live-lease.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`CREATE TABLE notifications (id TEXT PRIMARY KEY, channel TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, message TEXT NOT NULL, priority TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, lease_owner TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT '')`); err != nil {
+		t.Fatal(err)
+	}
+	insertPending(t, &App{db: db}, "slow-job")
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestServerProcessHelper$")
+	cmd.Env = append(os.Environ(), "GONOTIFY_SERVER_HELPER=hold", "GONOTIFY_SERVER_DB="+path)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil {
+		_ = cmd.Process.Kill()
+		t.Fatal(err)
+	}
+	parts := strings.Split(strings.TrimSpace(line), ":")
+	if len(parts) != 2 || parts[0] != "CLAIMED" || parts[1] != "slow-job" {
+		_ = cmd.Process.Kill()
+		t.Fatalf("unexpected child line %q", line)
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+
+	// Recovery runs while the first process is still executing a delayed job.
+	time.Sleep(300 * time.Millisecond)
+	recovery := exec.Command(os.Args[0], "-test.run=^TestServerProcessHelper$")
+	recovery.Env = append(os.Environ(), "GONOTIFY_SERVER_HELPER=recover", "GONOTIFY_SERVER_DB="+path)
+	out, err := recovery.CombinedOutput()
+	if err != nil {
+		t.Fatalf("second process recovery: %v: %s", err, out)
+	}
+	if strings.Contains(string(out), "RECLAIMED") {
+		t.Fatalf("second process reclaimed a live lease: %s", out)
+	}
+	if err = cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var status string
+	if err = db.QueryRow(`SELECT status FROM notifications WHERE id='slow-job'`).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != "delivered" {
+		t.Fatalf("delayed process status=%q; want delivered", status)
+	}
+}
+
+func TestServerProcessHelper(t *testing.T) {
+	mode := os.Getenv("GONOTIFY_SERVER_HELPER")
+	if mode == "" {
+		return
+	}
+	db, err := sql.Open("sqlite", os.Getenv("GONOTIFY_SERVER_DB"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err = db.Exec(`PRAGMA busy_timeout=5000`); err != nil {
+		t.Fatal(err)
+	}
+	a := &App{db: db, owner: "process-owner", leaseDuration: 200 * time.Millisecond}
+	if mode == "hold" {
+		n, token, ok, err := a.claim(context.Background())
+		if err != nil || !ok {
+			t.Fatalf("claim: ok=%v err=%v", ok, err)
+		}
+		fmt.Println("CLAIMED:" + n.ID)
+		completed, err := a.processClaim(context.Background(), n, token, func(ctx context.Context) error {
+			timer := time.NewTimer(900 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+		if err != nil || !completed {
+			t.Fatalf("delayed processing: completed=%v err=%v", completed, err)
+		}
+		return
+	}
+	if mode == "recover" {
+		if err = a.recoverClaims(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		_, _, ok, err := a.claim(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok {
+			fmt.Println("RECLAIMED")
+		}
+		return
+	}
+	t.Fatalf("unknown helper mode %q", mode)
+}
+
+func TestQueueCapacityAcrossProcesses(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "capacity.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`PRAGMA busy_timeout=5000; CREATE TABLE notifications (id TEXT PRIMARY KEY, channel TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, message TEXT NOT NULL, priority TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, lease_owner TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT '')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	outputs := runQueueChildren(t, path, "admit", 2)
+	accepted, rejected := 0, 0
+	for _, output := range outputs {
+		for _, line := range strings.Split(output, "\n") {
+			if strings.HasPrefix(line, "ACCEPTED:") {
+				accepted++
+			}
+			if strings.HasPrefix(line, "REJECTED:") {
+				rejected++
+			}
+		}
+	}
+	if accepted != 5 || rejected != 15 {
+		t.Fatalf("cross-process accepted=%d rejected=%d; want 5 and 15", accepted, rejected)
+	}
+}
+
+func runQueueChildren(t *testing.T, path, mode string, count int) []string {
+	t.Helper()
+	cmds := make([]*exec.Cmd, count)
+	outputs := make([]string, count)
+	buffers := make([]bytes.Buffer, count)
+	for i := range cmds {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestQueueProcessHelper$")
+		cmd.Env = append(os.Environ(), "GONOTIFY_QUEUE_HELPER=1", "GONOTIFY_QUEUE_DB="+path, "GONOTIFY_QUEUE_MODE="+mode, fmt.Sprintf("GONOTIFY_QUEUE_OWNER=child-%d", i))
+		cmd.Stdout = &buffers[i]
+		cmds[i] = cmd
+	}
+	for _, cmd := range cmds {
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, cmd := range cmds {
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("child %d failed: %v; output=%s", i, err, buffers[i].String())
+		}
+		outputs[i] = buffers[i].String()
+	}
+	return outputs
+}
+
+func TestQueueProcessHelper(t *testing.T) {
+	if os.Getenv("GONOTIFY_QUEUE_HELPER") != "1" {
+		return
+	}
+	db, err := sql.Open("sqlite", os.Getenv("GONOTIFY_QUEUE_DB"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err = db.Exec(`PRAGMA busy_timeout=5000`); err != nil {
+		t.Fatal(err)
+	}
+	a := &App{db: db, key: "test-key", owner: os.Getenv("GONOTIFY_QUEUE_OWNER"), capacity: 5}
+	switch os.Getenv("GONOTIFY_QUEUE_MODE") {
+	case "claim":
+		for {
+			n, _, ok, err := a.claim(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !ok {
+				break
+			}
+			fmt.Println("CLAIMED:" + n.ID)
+		}
+	case "admit":
+		for i := 0; i < 10; i++ {
+			body := `{"channel":"simulated","recipient":"u","subject":"s","message":"m"}`
+			r := httptest.NewRequest(http.MethodPost, "/api/v1/notifications", strings.NewReader(body))
+			r.Header.Set("Authorization", "Bearer test-key")
+			w := httptest.NewRecorder()
+			a.auth(a.create)(w, r)
+			if w.Code == http.StatusAccepted {
+				fmt.Println("ACCEPTED:", i)
+			} else if w.Code == http.StatusServiceUnavailable {
+				fmt.Println("REJECTED:", i)
+			} else {
+				t.Fatalf("unexpected admission status %d: %s", w.Code, w.Body.String())
+			}
+		}
+	default:
+		t.Fatalf("unknown helper mode")
+	}
+	return
+}
+
+func TestConcurrentClaimsDoNotDuplicateJobs(t *testing.T) {
+	a := testApp(t)
+	for i := 0; i < 20; i++ {
+		insertPending(t, a, fmt.Sprintf("job-%02d", i))
+	}
+	var wg sync.WaitGroup
+	claimed := make(chan string, 20)
+	errs := make(chan error, 20)
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			n, _, ok, err := a.claim(context.Background())
+			if err != nil {
+				errs <- err
+				return
+			}
+			if ok {
+				claimed <- n.ID
+			}
+		}()
+	}
+	wg.Wait()
+	close(claimed)
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	seen := make(map[string]bool)
+	for id := range claimed {
+		if seen[id] {
+			t.Fatalf("duplicate claim %q", id)
+		}
+		seen[id] = true
+	}
+	if len(seen) != 20 {
+		t.Fatalf("claimed %d jobs; want 20", len(seen))
+	}
+}
+
+func insertPending(t *testing.T, a *App, id string) {
+	t.Helper()
+	_, err := a.db.Exec(`INSERT INTO notifications(id,channel,recipient,subject,message,priority,status,created_at) VALUES(?,?,?,?,?,?,?,?)`, id, "simulated", "u", "s", "m", "normal", "pending", time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPendingJobSurvivesDatabaseReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.db")
+	open := func() *sql.DB {
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		db.SetMaxOpenConns(1)
+		return db
+	}
+	db := open()
+	if _, err := db.Exec(`CREATE TABLE notifications (id TEXT PRIMARY KEY, channel TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, message TEXT NOT NULL, priority TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, lease_owner TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT '')`); err != nil {
+		t.Fatal(err)
+	}
+	a := &App{db: db, owner: "before-restart", capacity: 10}
+	insertPending(t, a, "durable-pending")
+	if _, err := db.Exec(`UPDATE notifications SET status='processing',lease_owner='crashed-process',lease_until=? WHERE id=?`, time.Now().UTC().Add(-time.Second).Format(time.RFC3339Nano), "durable-pending"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = open()
+	defer db.Close()
+	a = &App{db: db, owner: "after-restart", capacity: 10}
+	if err := a.recoverClaims(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	n, _, ok, err := a.claim(context.Background())
+	if err != nil || !ok {
+		t.Fatalf("recovered claim: ok=%v err=%v", ok, err)
+	}
+	if n.ID != "durable-pending" {
+		t.Fatalf("recovered id=%q", n.ID)
+	}
+}
+
+func TestRecoverClaimsAfterRestart(t *testing.T) {
+	a := testApp(t)
+	insertPending(t, a, "pending")
+	insertPending(t, a, "processing")
+	if _, err := a.db.Exec(`UPDATE notifications SET status='processing',lease_owner='old-process',lease_until=? WHERE id='processing'`, time.Now().UTC().Add(-time.Minute).Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.recoverClaims(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var status, owner string
+	if err := a.db.QueryRow(`SELECT status,lease_owner FROM notifications WHERE id='processing'`).Scan(&status, &owner); err != nil {
+		t.Fatal(err)
+	}
+	if status != "pending" || owner != "" {
+		t.Fatalf("recovered status=%q owner=%q", status, owner)
+	}
+	claimed, _, ok, err := a.claim(context.Background())
+	if err != nil || !ok || claimed.ID == "" {
+		t.Fatalf("reclaimed: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestCreateOversizedBodyIsRejected(t *testing.T) {
+	a := testApp(t)
+	body := `{"channel":"simulated","recipient":"u","subject":"s","message":"` + strings.Repeat("x", 65<<10) + `"}`
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/notifications", strings.NewReader(body))
+	r.Header.Set("Authorization", "Bearer test-key")
+	w := httptest.NewRecorder()
+	a.auth(a.create)(w, r)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status=%d want=%d", w.Code, http.StatusBadRequest)
+	}
+}
+
+func TestCreatePersistsBeforeAccepting(t *testing.T) {
+	a := testApp(t)
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/notifications", strings.NewReader(`{"channel":"simulated","recipient":"u","subject":"s","message":"m"}`))
+	r.Header.Set("Authorization", "Bearer test-key")
+	w := httptest.NewRecorder()
+	a.auth(a.create)(w, r)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("status=%d", w.Code)
+	}
+	var status string
+	if err := a.db.QueryRowContext(context.Background(), `SELECT status FROM notifications`).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != "pending" {
+		t.Fatalf("status=%q want pending", status)
+	}
+}
