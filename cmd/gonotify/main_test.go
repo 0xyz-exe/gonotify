@@ -98,7 +98,7 @@ func TestVersionedMigrationPreservesLegacyNotificationRows(t *testing.T) {
 	if err = db.QueryRow(`SELECT subject FROM notifications WHERE id='legacy-row'`).Scan(&subject); err != nil {
 		t.Fatal(err)
 	}
-	if version != 3 || subject != "old" {
+	if version != 4 || subject != "old" {
 		t.Fatalf("version=%d subject=%q", version, subject)
 	}
 }
@@ -726,6 +726,297 @@ func TestCreateRejectsInvalidAndOversizedIdempotencyKeys(t *testing.T) {
 		if w.Code != http.StatusBadRequest {
 			t.Errorf("key length=%d status=%d", len(key), w.Code)
 		}
+	}
+}
+
+func TestM3RoutesReturnEmptyArraysAndMissingRecords(t *testing.T) {
+	a := testApp(t)
+	for _, path := range []string{"/api/v1/dead-letter", "/api/v1/notifications/missing/attempts", "/api/v1/notifications/missing/audit"} {
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		r.Header.Set("Authorization", "Bearer test-key")
+		w := httptest.NewRecorder()
+		a.handler().ServeHTTP(w, r)
+		if w.Code != http.StatusOK || !strings.HasPrefix(w.Body.String(), "[]") {
+			t.Errorf("GET %s status=%d body=%q", path, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestM3WorkerPersistsAttemptDLQAuditAndReplayIdempotency(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "m3-restart.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	if err = migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	a := testApp(t)
+	_ = a.db.Close()
+	a.db = db
+	defer db.Close()
+	a.adapters = map[string]DeliveryAdapter{"simulated": &simulatedAdapter{results: []error{errPermanent, nil}}}
+	insertPending(t, a, "m3-original")
+	_, err = a.db.Exec(`UPDATE notifications SET channel='simulated',recipient='user-one' WHERE id='m3-original'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); a.worker(ctx) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		var s string
+		_ = a.db.QueryRow(`SELECT status FROM notifications WHERE id='m3-original'`).Scan(&s)
+		if s == "failed" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var count int
+	if err = a.db.QueryRow(`SELECT count(*) FROM delivery_attempts WHERE notification_id='m3-original' AND outcome='failed'`).Scan(&count); err != nil || count != 1 {
+		cancel()
+		<-done
+		t.Fatalf("attempt count=%d err=%v", count, err)
+	}
+	attemptRequest := httptest.NewRequest(http.MethodGet, "/api/v1/notifications/m3-original/attempts", nil)
+	attemptRequest.Header.Set("Authorization", "Bearer test-key")
+	attemptResponse := httptest.NewRecorder()
+	a.handler().ServeHTTP(attemptResponse, attemptRequest)
+	var attempts []map[string]any
+	if attemptResponse.Code != http.StatusOK || json.Unmarshal(attemptResponse.Body.Bytes(), &attempts) != nil || len(attempts) != 1 || attempts[0]["failure_reason"] != "permanent delivery failure" || attempts[0]["claim_id"] != nil {
+		cancel()
+		<-done
+		t.Fatalf("attempt API response status=%d body=%s", attemptResponse.Code, attemptResponse.Body.String())
+	}
+	request := func(method, path, token, key string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, nil)
+		r.Header.Set("Authorization", "Bearer "+token)
+		if key != "" {
+			r.Header.Set("Idempotency-Key", key)
+		}
+		w := httptest.NewRecorder()
+		a.handler().ServeHTTP(w, r)
+		return w
+	}
+	if w := request(http.MethodGet, "/api/v1/dead-letter", "test-key", ""); w.Code != 200 || !strings.Contains(w.Body.String(), "m3-original") {
+		cancel()
+		<-done
+		t.Fatalf("DLQ %d %s", w.Code, w.Body.String())
+	}
+	first := request(http.MethodPost, "/api/v1/dead-letter/m3-original/replay", "test-key", "replay-001")
+	second := request(http.MethodPost, "/api/v1/dead-letter/m3-original/replay", "test-key", "replay-001")
+	if first.Code != 202 || second.Code != 202 {
+		cancel()
+		<-done
+		t.Fatalf("replay %d/%d", first.Code, second.Code)
+	}
+	var replay1, replay2 Notification
+	if err = json.Unmarshal(first.Body.Bytes(), &replay1); err != nil {
+		cancel()
+		<-done
+		t.Fatal(err)
+	}
+	if err = json.Unmarshal(second.Body.Bytes(), &replay2); err != nil {
+		cancel()
+		<-done
+		t.Fatal(err)
+	}
+	if replay1.ID == "m3-original" || replay1.ID != replay2.ID {
+		cancel()
+		<-done
+		t.Fatalf("replay IDs %q / %q", replay1.ID, replay2.ID)
+	}
+	var originalStatus string
+	if err = a.db.QueryRow(`SELECT status FROM notifications WHERE id='m3-original'`).Scan(&originalStatus); err != nil || originalStatus != "failed" {
+		cancel()
+		<-done
+		t.Fatalf("original status=%q err=%v", originalStatus, err)
+	}
+	delivered := false
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		var status string
+		if err = a.db.QueryRow(`SELECT status FROM notifications WHERE id=?`, replay1.ID).Scan(&status); err == nil && status == "delivered" {
+			delivered = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if !delivered {
+		t.Fatal("replay did not traverse worker lifecycle to delivered")
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err = migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	var persisted int
+	if err = db.QueryRow(`SELECT count(*) FROM delivery_attempts WHERE notification_id=?`, replay1.ID).Scan(&persisted); err != nil || persisted != 1 {
+		t.Fatalf("replay attempt persistence count=%d err=%v", persisted, err)
+	}
+	var audit int
+	if err = db.QueryRow(`SELECT count(*) FROM audit_events WHERE notification_id='m3-original' AND event_type='notification.replayed'`).Scan(&audit); err != nil || audit != 1 {
+		t.Fatalf("replay audit persistence count=%d err=%v", audit, err)
+	}
+	persistedReplay := httptest.NewRequest(http.MethodPost, "/api/v1/dead-letter/m3-original/replay", nil)
+	persistedReplay.Header.Set("Authorization", "Bearer test-key")
+	persistedReplay.Header.Set("Idempotency-Key", "replay-001")
+	persistedResponse := httptest.NewRecorder()
+	a.db = db
+	a.handler().ServeHTTP(persistedResponse, persistedReplay)
+	var afterRestart Notification
+	if persistedResponse.Code != http.StatusAccepted || json.Unmarshal(persistedResponse.Body.Bytes(), &afterRestart) != nil || afterRestart.ID != replay1.ID {
+		t.Fatalf("replay idempotency after restart: status=%d body=%s", persistedResponse.Code, persistedResponse.Body.String())
+	}
+}
+
+func TestM3InAppCompletionRequiresExactlyOneOpenAttempt(t *testing.T) {
+	a := testApp(t)
+	insertPending(t, a, "inapp-missing-attempt")
+	if _, err := a.db.Exec(`UPDATE notifications SET channel='in_app' WHERE id='inapp-missing-attempt'`); err != nil {
+		t.Fatal(err)
+	}
+	n, token, ok, err := a.claim(context.Background())
+	if err != nil || !ok {
+		t.Fatalf("claim ok=%v err=%v", ok, err)
+	}
+	if _, err = a.db.Exec(`DELETE FROM delivery_attempts WHERE claim_id=?`, token); err != nil {
+		t.Fatal(err)
+	}
+	if done, err := a.completeInAppClaim(context.Background(), n, token); err == nil || done {
+		t.Fatalf("completion accepted without attempt: done=%v err=%v", done, err)
+	}
+	var status string
+	var inboxRows int
+	if err = a.db.QueryRow(`SELECT status FROM notifications WHERE id=?`, n.ID).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if err = a.db.QueryRow(`SELECT count(*) FROM inbox WHERE notification_id=?`, n.ID).Scan(&inboxRows); err != nil {
+		t.Fatal(err)
+	}
+	if status != "processing" || inboxRows != 0 {
+		t.Fatalf("partial completion: status=%s inbox=%d", status, inboxRows)
+	}
+}
+
+func TestM3DeliveredStateCannotBeClaimedAgain(t *testing.T) {
+	a := testApp(t)
+	insertPending(t, a, "delivered-terminal")
+	n, token, ok, err := a.claim(context.Background())
+	if err != nil || !ok {
+		t.Fatalf("claim ok=%v err=%v", ok, err)
+	}
+	if done, err := a.completeClaim(context.Background(), n.ID, token); err != nil || !done {
+		t.Fatalf("complete=%v err=%v", done, err)
+	}
+	if _, _, ok, err = a.claim(context.Background()); err != nil || ok {
+		t.Fatalf("delivered job reclaimed ok=%v err=%v", ok, err)
+	}
+	if done, err := a.completeClaim(context.Background(), n.ID, token); err != nil || done {
+		t.Fatalf("duplicate completion result done=%v err=%v", done, err)
+	}
+	var deliveredEvents int
+	if err = a.db.QueryRow(`SELECT count(*) FROM audit_events WHERE notification_id=? AND event_type='notification.delivered'`, n.ID).Scan(&deliveredEvents); err != nil || deliveredEvents != 1 {
+		t.Fatalf("delivered audit count=%d err=%v", deliveredEvents, err)
+	}
+	var attempts int
+	if err = a.db.QueryRow(`SELECT count(*) FROM delivery_attempts WHERE notification_id=?`, n.ID).Scan(&attempts); err != nil || attempts != 1 {
+		t.Fatalf("attempts=%d err=%v", attempts, err)
+	}
+}
+
+func TestM3CancellationClosesPendingAndScheduledClaims(t *testing.T) {
+	a := testApp(t)
+	a.principals = map[string]string{"alice-token": "alice"}
+	insertPending(t, a, "cancel-http")
+	if _, err := a.db.Exec(`UPDATE notifications SET recipient='alice',channel='simulated' WHERE id='cancel-http'`); err != nil {
+		t.Fatal(err)
+	}
+	claim, token, ok, err := a.claim(context.Background())
+	if err != nil || !ok {
+		t.Fatalf("claim %v %v", ok, err)
+	}
+	if terminal, err := a.failClaim(context.Background(), claim, token, errTransient); err != nil || terminal {
+		t.Fatalf("schedule retry %v %v", terminal, err)
+	}
+	r := httptest.NewRequest(http.MethodDelete, "/api/v1/notifications/cancel-http", nil)
+	r.Header.Set("Authorization", "Bearer alice-token")
+	w := httptest.NewRecorder()
+	a.handler().ServeHTTP(w, r)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("cancel status=%d body=%s", w.Code, w.Body.String())
+	}
+	if _, _, ok, err = a.claim(context.Background()); err != nil || ok {
+		t.Fatalf("cancelled job reclaimed ok=%v err=%v", ok, err)
+	}
+	var status string
+	if err = a.db.QueryRow(`SELECT status FROM notifications WHERE id='cancel-http'`).Scan(&status); err != nil || status != "cancelled" {
+		t.Fatalf("status=%s err=%v", status, err)
+	}
+	if done, err := a.completeClaim(context.Background(), claim.ID, token); err == nil && done {
+		t.Fatal("stale completion accepted")
+	}
+}
+
+func TestM3ExpiredLeaseRecordsUncertainAttemptBeforeRequeue(t *testing.T) {
+	a := testApp(t)
+	a.leaseDuration = time.Millisecond
+	insertPending(t, a, "uncertain-job")
+	n, token, ok, err := a.claim(context.Background())
+	if err != nil || !ok {
+		t.Fatalf("claim ok=%v err=%v", ok, err)
+	}
+	if n.ID != "uncertain-job" {
+		t.Fatalf("claimed=%s", n.ID)
+	}
+	time.Sleep(5 * time.Millisecond)
+	if err = a.recoverClaims(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var status, outcome, reason string
+	if err = a.db.QueryRow(`SELECT status FROM notifications WHERE id=?`, n.ID).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if err = a.db.QueryRow(`SELECT outcome,failure_reason FROM delivery_attempts WHERE claim_id=?`, token).Scan(&outcome, &reason); err != nil {
+		t.Fatal(err)
+	}
+	if status != "pending" || outcome != "interrupted" || !strings.Contains(reason, "uncertain") {
+		t.Fatalf("state=%s outcome=%s reason=%q", status, outcome, reason)
+	}
+}
+
+func TestM3ReplayRejectsNonFailedAndUnauthorizedAndValidatesPagination(t *testing.T) {
+	a := testApp(t)
+	insertPending(t, a, "still-pending")
+	if _, err := a.db.Exec(`UPDATE notifications SET recipient='alice' WHERE id='still-pending'`); err != nil {
+		t.Fatal(err)
+	}
+	a.principals = map[string]string{"alice-token": "alice", "bob-token": "bob"}
+	request := func(method, path, token string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, nil)
+		r.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		a.handler().ServeHTTP(w, r)
+		return w
+	}
+	if w := request(http.MethodPost, "/api/v1/dead-letter/still-pending/replay", "alice-token"); w.Code != http.StatusConflict {
+		t.Fatalf("pending replay status=%d", w.Code)
+	}
+	if w := request(http.MethodGet, "/api/v1/notifications/still-pending/attempts", "bob-token"); w.Code != http.StatusNotFound {
+		t.Fatalf("cross-principal attempts status=%d", w.Code)
+	}
+	if w := request(http.MethodGet, "/api/v1/dead-letter?limit=0", "alice-token"); w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid pagination status=%d", w.Code)
 	}
 }
 

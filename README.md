@@ -14,10 +14,13 @@ Captured from the actual application running locally. This unauthenticated view 
 - Authenticated notification intake, atomic queue admission, durable retry scheduling, lease renewal and token-fenced completion.
 - Local in-app inbox with persistent read state and recipient-scoped bearer principals; admin principal configured by `GONOTIFY_API_KEY`, optional recipient credential map by `GONOTIFY_PRINCIPALS_JSON` (JSON token-to-principal map).
 - Persistent `Idempotency-Key` handling, scoped per authenticated principal; identical validated requests return the accepted notification, changed payloads return HTTP 409.
+- SQLite v4 delivery attempt history and append-only runtime audit events; inspect via authenticated attempts/audit APIs.
+- Failed notifications form the Dead Letter Queue; authenticated filters/pagination, detail inspection, safe replay to a new notification ID with principal-scoped idempotency.
+- Cancellation is limited to pending/scheduled notifications. Processing/external SMTP side effects cannot be guaranteed cancelled once accepted.
 - Simulated adapter for deterministic/local use. Optional SMTP adapter stays disabled unless `GONOTIFY_SMTP_ENABLED=true`; supports disabled, required STARTTLS, or implicit TLS modes.
 - Runs on `127.0.0.1:8080` only.
 
-SMTP uses at-least-once processing: a relay may accept a message before process failure prevents local completion, causing duplicate external mail. Request idempotency prevents duplicate acceptance only; it does not ensure exactly-once SMTP delivery. Recipient tokens are supplied through environment configuration; there is no rotation/revocation UI. SMTP protocol delivery and required-TLS downgrade refusal are tested against loopback fixtures; successful TLS negotiation/auth interoperability is not yet verified. No external recipient is contacted. Full security redesign, DLQ, rate limits, metrics, Docker, complete documentation and E2E remain outside this prototype. Browser sessions/SSE remain process-local; multi-instance deployment is unsupported.
+SMTP uses at-least-once processing: a relay may accept a message before process failure prevents local completion, causing duplicate external mail. Request idempotency prevents duplicate acceptance only; it does not ensure exactly-once SMTP delivery. Recipient tokens are supplied through environment configuration; there is no rotation/revocation UI. SMTP protocol delivery and required-TLS downgrade refusal are tested against loopback fixtures; successful TLS negotiation/auth interoperability is not yet verified. No external recipient is contacted. Full security redesign, rate limits, metrics, Docker and complete E2E remain outside this prototype. Browser sessions/SSE remain process-local; multi-instance deployment is unsupported.
 
 ## Run
 

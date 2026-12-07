@@ -23,6 +23,7 @@ import (
 	"net/textproto"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -35,16 +36,17 @@ import (
 var assets embed.FS
 
 type Notification struct {
-	ID          string    `json:"id"`
-	Channel     string    `json:"channel"`
-	Recipient   string    `json:"recipient"`
-	Subject     string    `json:"subject"`
-	Message     string    `json:"message"`
-	Priority    string    `json:"priority"`
-	Status      string    `json:"status"`
-	CreatedAt   time.Time `json:"created_at"`
-	Attempts    int       `json:"attempts"`
-	MaxAttempts int       `json:"max_attempts"`
+	ID            string    `json:"id"`
+	Channel       string    `json:"channel"`
+	Recipient     string    `json:"recipient"`
+	Subject       string    `json:"subject"`
+	Message       string    `json:"message"`
+	Priority      string    `json:"priority"`
+	Status        string    `json:"status"`
+	CreatedAt     time.Time `json:"created_at"`
+	Attempts      int       `json:"attempts"`
+	MaxAttempts   int       `json:"max_attempts"`
+	FailureReason string    `json:"failure_reason,omitempty"`
 }
 
 type DeliveryError struct {
@@ -222,6 +224,51 @@ func (a *App) authenticate(token string) (string, bool) {
 	return "", false
 }
 
+type auditEvent struct {
+	ID                    string    `json:"id"`
+	NotificationID        string    `json:"notification_id"`
+	EventType             string    `json:"event_type"`
+	OccurredAt            time.Time `json:"occurred_at"`
+	Actor                 string    `json:"actor"`
+	PreviousState         string    `json:"previous_state"`
+	NewState              string    `json:"new_state"`
+	Metadata              string    `json:"metadata"`
+	RelatedNotificationID string    `json:"related_notification_id"`
+}
+type deliveryAttempt struct {
+	ID             string    `json:"id"`
+	NotificationID string    `json:"notification_id"`
+	AttemptNumber  int       `json:"attempt_number"`
+	ClaimID        string    `json:"-"`
+	StartedAt      time.Time `json:"started_at"`
+	CompletedAt    time.Time `json:"completed_at"`
+	Adapter        string    `json:"adapter"`
+	Outcome        string    `json:"outcome"`
+	FailureReason  string    `json:"failure_reason"`
+	Retryable      bool      `json:"retryable"`
+	DurationMS     int64     `json:"duration_ms"`
+	NextAttemptAt  string    `json:"next_attempt_at,omitempty"`
+}
+
+func randomID() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+func addAudit(ctx context.Context, tx *sql.Tx, notificationID, event, actor, prev, next, metadata, related string, at time.Time) error {
+	id, err := randomID()
+	if err != nil {
+		return err
+	}
+	if metadata == "" {
+		metadata = "{}"
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO audit_events(id,notification_id,event_type,occurred_at,actor,previous_state,new_state,metadata,related_notification_id) VALUES(?,?,?,?,?,?,?,?,?)`, id, notificationID, event, leaseTimestamp(at), actor, prev, next, metadata, related)
+	return err
+}
+
 type App struct {
 	adapters      map[string]DeliveryAdapter
 	db            *sql.DB
@@ -299,6 +346,24 @@ func migrate(db *sql.DB) error {
 	if _, err = tx.Exec(`CREATE INDEX IF NOT EXISTS inbox_recipient_date ON inbox(recipient,delivered_at DESC)`); err != nil {
 		return err
 	}
+	if _, err = tx.Exec(`CREATE TABLE IF NOT EXISTS delivery_attempts (id TEXT PRIMARY KEY, notification_id TEXT NOT NULL, attempt_number INTEGER NOT NULL, claim_id TEXT NOT NULL UNIQUE, started_at TEXT NOT NULL, completed_at TEXT NOT NULL, adapter TEXT NOT NULL, outcome TEXT NOT NULL, failure_reason TEXT NOT NULL DEFAULT '', retryable INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER NOT NULL DEFAULT 0, next_attempt_at TEXT NOT NULL DEFAULT '', FOREIGN KEY(notification_id) REFERENCES notifications(id))`); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`CREATE INDEX IF NOT EXISTS attempts_notification_order ON delivery_attempts(notification_id,attempt_number,id)`); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`CREATE TABLE IF NOT EXISTS audit_events (id TEXT PRIMARY KEY, notification_id TEXT NOT NULL, event_type TEXT NOT NULL, occurred_at TEXT NOT NULL, actor TEXT NOT NULL, previous_state TEXT NOT NULL DEFAULT '', new_state TEXT NOT NULL DEFAULT '', metadata TEXT NOT NULL DEFAULT '{}', related_notification_id TEXT NOT NULL DEFAULT '', FOREIGN KEY(notification_id) REFERENCES notifications(id))`); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`CREATE INDEX IF NOT EXISTS audit_notification_order ON audit_events(notification_id,occurred_at,id)`); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`CREATE TABLE IF NOT EXISTS replay_keys (principal TEXT NOT NULL, key TEXT NOT NULL, fingerprint BLOB NOT NULL, notification_id TEXT, created_at TEXT NOT NULL, PRIMARY KEY(principal,key))`); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`CREATE INDEX IF NOT EXISTS notifications_dlq ON notifications(status,created_at,id)`); err != nil {
+		return err
+	}
 	if _, err = tx.Exec(`CREATE INDEX IF NOT EXISTS notifications_due ON notifications(status,next_attempt_at,created_at)`); err != nil {
 		return err
 	}
@@ -306,8 +371,8 @@ func migrate(db *sql.DB) error {
 	if err = tx.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		return err
 	}
-	if version < 3 {
-		if _, err = tx.Exec(`PRAGMA user_version=3`); err != nil {
+	if version < 4 {
+		if _, err = tx.Exec(`PRAGMA user_version=4`); err != nil {
 			return err
 		}
 	}
@@ -361,7 +426,7 @@ func main() {
 			panic("invalid GONOTIFY_PRINCIPALS_JSON")
 		}
 		for token, principal := range principals {
-			if len(token) < 32 || principal == "" || len(principal) > 256 {
+			if len(token) < 32 || principal == "" || principal == "administrator" || len(principal) > 256 {
 				panic("invalid principal credential configuration")
 			}
 		}
@@ -407,9 +472,15 @@ func (a *App) handler() http.Handler {
 	})
 	mux.HandleFunc("GET /api/v1/notifications", a.auth(a.list))
 	mux.HandleFunc("POST /api/v1/notifications", a.auth(a.create))
+	mux.HandleFunc("DELETE /api/v1/notifications/{id}", a.auth(a.cancelNotification))
 	mux.HandleFunc("GET /api/v1/inbox", a.auth(a.listInbox))
 	mux.HandleFunc("GET /api/v1/inbox/{id}", a.auth(a.getInbox))
 	mux.HandleFunc("POST /api/v1/inbox/{id}/read", a.auth(a.markInboxRead))
+	mux.HandleFunc("GET /api/v1/notifications/{id}/attempts", a.auth(a.listAttempts))
+	mux.HandleFunc("GET /api/v1/notifications/{id}/audit", a.auth(a.listAudit))
+	mux.HandleFunc("GET /api/v1/dead-letter", a.auth(a.listDeadLetter))
+	mux.HandleFunc("GET /api/v1/dead-letter/{id}", a.auth(a.getDeadLetter))
+	mux.HandleFunc("POST /api/v1/dead-letter/{id}/replay", a.auth(a.replayDeadLetter))
 	mux.HandleFunc("POST /api/v1/session", a.auth(a.createBrowserSession))
 	mux.HandleFunc("GET /api/v1/events", a.sessionAuth(a.events))
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
@@ -503,6 +574,290 @@ func (a *App) principal(r *http.Request) string {
 		return a.principalID
 	}
 	return "administrator"
+}
+
+func boundedPage(r *http.Request) (int, int, bool) {
+	limit := 50
+	offset := 0
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		n, e := strconv.Atoi(raw)
+		if e != nil || n < 1 || n > 100 {
+			return 0, 0, false
+		}
+		limit = n
+	}
+	if raw := r.URL.Query().Get("offset"); raw != "" {
+		n, e := strconv.Atoi(raw)
+		if e != nil || n < 0 || n > 1000000 {
+			return 0, 0, false
+		}
+		offset = n
+	}
+	return limit, offset, true
+}
+func (a *App) owns(r *http.Request, id string) bool {
+	if a.principal(r) == "administrator" {
+		return true
+	}
+	var recipient string
+	err := a.db.QueryRowContext(r.Context(), `SELECT recipient FROM notifications WHERE id=?`, id).Scan(&recipient)
+	return err == nil && recipient == a.principal(r)
+}
+func (a *App) listAttempts(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !a.owns(r, id) {
+		http.NotFound(w, r)
+		return
+	}
+	limit, offset, ok := boundedPage(r)
+	if !ok {
+		http.Error(w, "invalid pagination", 400)
+		return
+	}
+	rows, err := a.db.QueryContext(r.Context(), `SELECT id,notification_id,attempt_number,claim_id,started_at,completed_at,adapter,outcome,failure_reason,retryable,duration_ms,next_attempt_at FROM delivery_attempts WHERE notification_id=? ORDER BY attempt_number,id LIMIT ? OFFSET ?`, id, limit, offset)
+	if err != nil {
+		http.Error(w, "attempt query failed", 500)
+		return
+	}
+	defer rows.Close()
+	out := []deliveryAttempt{}
+	for rows.Next() {
+		var x deliveryAttempt
+		var start, done string
+		var retry int
+		if err = rows.Scan(&x.ID, &x.NotificationID, &x.AttemptNumber, &x.ClaimID, &start, &done, &x.Adapter, &x.Outcome, &x.FailureReason, &retry, &x.DurationMS, &x.NextAttemptAt); err != nil {
+			http.Error(w, "attempt query failed", 500)
+			return
+		}
+		x.StartedAt, _ = time.Parse(time.RFC3339Nano, start)
+		x.CompletedAt, _ = time.Parse(time.RFC3339Nano, done)
+		x.Retryable = retry != 0
+		out = append(out, x)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
+}
+func (a *App) listAudit(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !a.owns(r, id) {
+		http.NotFound(w, r)
+		return
+	}
+	limit, offset, ok := boundedPage(r)
+	if !ok {
+		http.Error(w, "invalid pagination", 400)
+		return
+	}
+	rows, err := a.db.QueryContext(r.Context(), `SELECT id,notification_id,event_type,occurred_at,actor,previous_state,new_state,metadata,related_notification_id FROM audit_events WHERE notification_id=? ORDER BY occurred_at,id LIMIT ? OFFSET ?`, id, limit, offset)
+	if err != nil {
+		http.Error(w, "audit query failed", 500)
+		return
+	}
+	defer rows.Close()
+	out := []auditEvent{}
+	for rows.Next() {
+		var e auditEvent
+		var at string
+		if err = rows.Scan(&e.ID, &e.NotificationID, &e.EventType, &at, &e.Actor, &e.PreviousState, &e.NewState, &e.Metadata, &e.RelatedNotificationID); err != nil {
+			http.Error(w, "audit query failed", 500)
+			return
+		}
+		e.OccurredAt, _ = time.Parse(time.RFC3339Nano, at)
+		out = append(out, e)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
+}
+func (a *App) listDeadLetter(w http.ResponseWriter, r *http.Request) {
+	limit, offset, ok := boundedPage(r)
+	if !ok {
+		http.Error(w, "invalid pagination", 400)
+		return
+	}
+	q := `SELECT id,channel,recipient,subject,message,priority,status,created_at,attempts,max_attempts,last_error FROM notifications WHERE status='failed'`
+	args := []any{}
+	if a.principal(r) != "administrator" {
+		q += ` AND recipient=?`
+		args = append(args, a.principal(r))
+	}
+	for _, f := range []struct{ key, col string }{{"channel", "channel"}, {"category", "last_error"}, {"from", "created_at"}, {"to", "created_at"}} {
+		v := r.URL.Query().Get(f.key)
+		if v == "" {
+			continue
+		}
+		op := "="
+		if f.key == "from" {
+			op = ">="
+		}
+		if f.key == "to" {
+			op = "<="
+		}
+		q += ` AND ` + f.col + op + `?`
+		args = append(args, v)
+	}
+	q += ` ORDER BY created_at,id LIMIT ? OFFSET ?`
+	args = append(args, limit, offset)
+	rows, err := a.db.QueryContext(r.Context(), q, args...)
+	if err != nil {
+		http.Error(w, "dead-letter query failed", 500)
+		return
+	}
+	defer rows.Close()
+	out := []Notification{}
+	for rows.Next() {
+		var n Notification
+		var created string
+		if err = rows.Scan(&n.ID, &n.Channel, &n.Recipient, &n.Subject, &n.Message, &n.Priority, &n.Status, &created, &n.Attempts, &n.MaxAttempts, &n.FailureReason); err != nil {
+			http.Error(w, "dead-letter query failed", 500)
+			return
+		}
+		n.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
+		if a.principal(r) != "administrator" && n.Recipient != a.principal(r) {
+			continue
+		}
+		out = append(out, n)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
+}
+func (a *App) getDeadLetter(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !a.owns(r, id) {
+		http.NotFound(w, r)
+		return
+	}
+	var n Notification
+	var created string
+	err := a.db.QueryRowContext(r.Context(), `SELECT id,channel,recipient,subject,message,priority,status,created_at,attempts,max_attempts,last_error FROM notifications WHERE id=? AND status='failed'`, id).Scan(&n.ID, &n.Channel, &n.Recipient, &n.Subject, &n.Message, &n.Priority, &n.Status, &created, &n.Attempts, &n.MaxAttempts, &n.FailureReason)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	n.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(n)
+}
+func (a *App) replayDeadLetter(w http.ResponseWriter, r *http.Request) {
+	originalID := r.PathValue("id")
+	if !a.owns(r, originalID) {
+		http.NotFound(w, r)
+		return
+	}
+	key := r.Header.Get("Idempotency-Key")
+	if key != "" && !validIdempotencyKey(key) {
+		http.Error(w, "invalid idempotency key", 400)
+		return
+	}
+	var original Notification
+	var created string
+	err := a.db.QueryRowContext(r.Context(), `SELECT id,channel,recipient,subject,message,priority,status,created_at,max_attempts FROM notifications WHERE id=? AND status='failed'`, originalID).Scan(&original.ID, &original.Channel, &original.Recipient, &original.Subject, &original.Message, &original.Priority, &original.Status, &created, &original.MaxAttempts)
+	if errors.Is(err, sql.ErrNoRows) {
+		var status string
+		if e := a.db.QueryRowContext(r.Context(), `SELECT status FROM notifications WHERE id=?`, originalID).Scan(&status); e == nil && status != "failed" {
+			http.Error(w, "notification is not terminally failed", 409)
+			return
+		}
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		http.Error(w, "replay source lookup failed", 500)
+		return
+	}
+	if original.Channel == "smtp" && a.adapters["smtp"] == nil {
+		http.Error(w, "SMTP is disabled", 503)
+		return
+	}
+	original.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
+	principal := a.principal(r)
+	fingerprint, _ := json.Marshal(struct{ ID, Channel, Recipient, Subject, Message, Priority string }{original.ID, original.Channel, original.Recipient, original.Subject, original.Message, original.Priority})
+	sum := sha256.Sum256(fingerprint)
+	tx, err := a.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		http.Error(w, "persistence failure", 500)
+		return
+	}
+	defer tx.Rollback()
+	if key != "" {
+		res, e := tx.ExecContext(r.Context(), `INSERT INTO replay_keys(principal,key,fingerprint,notification_id,created_at) VALUES(?,?,?,?,?) ON CONFLICT(principal,key) DO NOTHING`, principal, key, sum[:], "", leaseTimestamp(migrationNow(a)))
+		if e != nil {
+			http.Error(w, "replay persistence failure", 500)
+			return
+		}
+		inserted, _ := res.RowsAffected()
+		if inserted == 0 {
+			var prior []byte
+			var replayID string
+			e = tx.QueryRowContext(r.Context(), `SELECT fingerprint,notification_id FROM replay_keys WHERE principal=? AND key=?`, principal, key).Scan(&prior, &replayID)
+			if e != nil {
+				http.Error(w, "replay persistence failure", 500)
+				return
+			}
+			if !hmac.Equal(prior, sum[:]) {
+				http.Error(w, "idempotency key conflict", 409)
+				return
+			}
+			var n Notification
+			var ct string
+			e = tx.QueryRowContext(r.Context(), `SELECT id,channel,recipient,subject,message,priority,status,created_at,attempts,max_attempts FROM notifications WHERE id=?`, replayID).Scan(&n.ID, &n.Channel, &n.Recipient, &n.Subject, &n.Message, &n.Priority, &n.Status, &ct, &n.Attempts, &n.MaxAttempts)
+			if e != nil {
+				http.Error(w, "replay persistence failure", 500)
+				return
+			}
+			n.CreatedAt, _ = time.Parse(time.RFC3339Nano, ct)
+			if e = tx.Commit(); e != nil {
+				http.Error(w, "replay persistence failure", 500)
+				return
+			}
+			writeNotification(w, n)
+			return
+		}
+	}
+	id, e := randomID()
+	if e != nil {
+		http.Error(w, "request failed", 500)
+		return
+	}
+	now := migrationNow(a)
+	replay := original
+	replay.ID = id
+	replay.Status = "pending"
+	replay.CreatedAt = now
+	replay.Attempts = 0
+	replay.MaxAttempts = original.MaxAttempts
+	if replay.MaxAttempts <= 0 {
+		replay.MaxAttempts = a.maxAttempts
+	}
+	res, e := tx.ExecContext(r.Context(), `INSERT INTO notifications(id,channel,recipient,subject,message,priority,status,created_at,max_attempts) SELECT ?,?,?,?,?,?,'pending',?,? WHERE (SELECT count(*) FROM notifications WHERE status IN ('pending','processing','retry_scheduled')) < ?`, id, replay.Channel, replay.Recipient, replay.Subject, replay.Message, replay.Priority, now.Format(time.RFC3339Nano), replay.MaxAttempts, a.capacity)
+	if e != nil {
+		http.Error(w, "replay persistence failed", 500)
+		return
+	}
+	count, _ := res.RowsAffected()
+	if count != 1 {
+		http.Error(w, "queue full", 503)
+		return
+	}
+	if key != "" {
+		if _, e = tx.ExecContext(r.Context(), `UPDATE replay_keys SET notification_id=? WHERE principal=? AND key=?`, id, principal, key); e != nil {
+			http.Error(w, "replay persistence failed", 500)
+			return
+		}
+	}
+	if e = addAudit(r.Context(), tx, originalID, "notification.replayed", principal, "failed", "failed", "{}", id, now); e != nil {
+		http.Error(w, "replay persistence failed", 500)
+		return
+	}
+	if e = addAudit(r.Context(), tx, id, "notification.created", principal, "", "pending", "{}", originalID, now); e != nil {
+		http.Error(w, "replay persistence failed", 500)
+		return
+	}
+	if e = tx.Commit(); e != nil {
+		http.Error(w, "replay persistence failed", 500)
+		return
+	}
+	a.publish(replay)
+	writeNotification(w, replay)
 }
 
 func (a *App) create(w http.ResponseWriter, r *http.Request) {
@@ -619,6 +974,10 @@ func (a *App) create(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "queue full", 503)
 		return
 	}
+	if err = addAudit(r.Context(), tx, n.ID, "notification.created", principal, "", "pending", "{}", "", migrationNow(a)); err != nil {
+		http.Error(w, "persistence failure", 500)
+		return
+	}
 	if err = tx.Commit(); err != nil {
 		http.Error(w, "persistence failure", 500)
 		return
@@ -715,8 +1074,65 @@ func (a *App) inboxQuery(w http.ResponseWriter, r *http.Request, id string) {
 }
 func (a *App) listInbox(w http.ResponseWriter, r *http.Request) { a.inboxQuery(w, r, "") }
 func (a *App) getInbox(w http.ResponseWriter, r *http.Request)  { a.inboxQuery(w, r, r.PathValue("id")) }
+func (a *App) cancelNotification(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !a.owns(r, id) {
+		http.NotFound(w, r)
+		return
+	}
+	tx, err := a.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		http.Error(w, "cancellation failed", 500)
+		return
+	}
+	defer tx.Rollback()
+	var status string
+	if err = tx.QueryRowContext(r.Context(), `SELECT status FROM notifications WHERE id=?`, id).Scan(&status); err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if status != "pending" && status != "retry_scheduled" {
+		http.Error(w, "notification cannot be cancelled in its current state", 409)
+		return
+	}
+	now := migrationNow(a)
+	res, err := tx.ExecContext(r.Context(), `UPDATE notifications SET status='cancelled',next_attempt_at='',lease_owner='',lease_until='' WHERE id=? AND status=?`, id, status)
+	if err != nil {
+		http.Error(w, "cancellation failed", 500)
+		return
+	}
+	count, _ := res.RowsAffected()
+	if count != 1 {
+		http.Error(w, "notification state changed", 409)
+		return
+	}
+	if err = addAudit(r.Context(), tx, id, "notification.cancelled", a.principal(r), status, "cancelled", "{}", "", now); err != nil {
+		http.Error(w, "cancellation failed", 500)
+		return
+	}
+	if err = tx.Commit(); err != nil {
+		http.Error(w, "cancellation failed", 500)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (a *App) markInboxRead(w http.ResponseWriter, r *http.Request) {
-	res, err := a.db.ExecContext(r.Context(), `UPDATE inbox SET read_at=? WHERE id=? AND recipient=? AND read_at=''`, leaseTimestamp(migrationNow(a)), r.PathValue("id"), a.principal(r))
+	tx, err := a.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		http.Error(w, "inbox update failed", 500)
+		return
+	}
+	defer tx.Rollback()
+	id := r.PathValue("id")
+	principal := a.principal(r)
+	now := migrationNow(a)
+	var notificationID string
+	if err = tx.QueryRowContext(r.Context(), `SELECT notification_id FROM inbox WHERE id=? AND recipient=?`, id, principal).Scan(&notificationID); err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	res, err := tx.ExecContext(r.Context(), `UPDATE inbox SET read_at=? WHERE id=? AND recipient=? AND read_at=''`, leaseTimestamp(now), id, principal)
 	if err != nil {
 		http.Error(w, "inbox update failed", 500)
 		return
@@ -726,12 +1142,15 @@ func (a *App) markInboxRead(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "inbox update failed", 500)
 		return
 	}
-	if n == 0 {
-		var exists int
-		if err = a.db.QueryRowContext(r.Context(), `SELECT count(*) FROM inbox WHERE id=? AND recipient=?`, r.PathValue("id"), a.principal(r)).Scan(&exists); err != nil || exists == 0 {
-			http.NotFound(w, r)
+	if n == 1 {
+		if err = addAudit(r.Context(), tx, notificationID, "notification.read", principal, "unread", "read", "{}", "", now); err != nil {
+			http.Error(w, "inbox update failed", 500)
 			return
 		}
+	}
+	if err = tx.Commit(); err != nil {
+		http.Error(w, "inbox update failed", 500)
+		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -739,9 +1158,45 @@ func (a *App) markInboxRead(w http.ResponseWriter, r *http.Request) {
 func leaseTimestamp(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05.000000000Z") }
 
 func (a *App) recoverClaims(ctx context.Context) error {
-	now := leaseTimestamp(time.Now())
-	_, err := a.db.ExecContext(ctx, `UPDATE notifications SET status='pending', lease_owner='', lease_until='' WHERE status='processing' AND julianday(lease_until)<=julianday(?)`, now)
-	return err
+	nowTime := migrationNow(a)
+	now := leaseTimestamp(nowTime)
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT id,lease_owner FROM notifications WHERE status='processing' AND julianday(lease_until)<=julianday(?)`, now)
+	if err != nil {
+		return err
+	}
+	type stale struct{ id, token string }
+	var expired []stale
+	for rows.Next() {
+		var x stale
+		if err = rows.Scan(&x.id, &x.token); err != nil {
+			rows.Close()
+			return err
+		}
+		expired = append(expired, x)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, x := range expired {
+		if _, err = tx.ExecContext(ctx, `UPDATE notifications SET status='pending',lease_owner='',lease_until='' WHERE id=? AND status='processing' AND lease_owner=?`, x.id, x.token); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE delivery_attempts SET completed_at=?,outcome='interrupted',failure_reason='delivery outcome uncertain after lease expiry' WHERE claim_id=? AND outcome='processing'`, now, x.token)
+		if err != nil {
+			return err
+		}
+		if err = addAudit(ctx, tx, x.id, "notification.interrupted", "system", "processing", "pending", `{"delivery_outcome":"uncertain"}`, "", nowTime); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (a *App) renewClaim(ctx context.Context, id, token string) (bool, error) {
@@ -787,12 +1242,49 @@ func retryDelay(attempt int, base, ceiling time.Duration, sample float64) time.D
 }
 
 func (a *App) completeClaim(ctx context.Context, id, token string) (bool, error) {
-	res, err := a.db.ExecContext(ctx, `UPDATE notifications SET status='delivered',lease_owner='',lease_until='' WHERE id=? AND status='processing' AND lease_owner=?`, id, token)
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	now := migrationNow(a)
+	res, err := tx.ExecContext(ctx, `UPDATE notifications SET status='delivered',lease_owner='',lease_until='' WHERE id=? AND status='processing' AND lease_owner=?`, id, token)
 	if err != nil {
 		return false, err
 	}
 	n, err := res.RowsAffected()
-	return n == 1, err
+	if err != nil || n != 1 {
+		return false, err
+	}
+	var started string
+	_ = tx.QueryRowContext(ctx, `SELECT started_at FROM delivery_attempts WHERE claim_id=? AND outcome='processing'`, token).Scan(&started)
+	begin, _ := time.Parse(time.RFC3339Nano, started)
+	duration := int64(0)
+	if !begin.IsZero() {
+		duration = now.Sub(begin).Milliseconds()
+	}
+	attempt, err := tx.ExecContext(ctx, `UPDATE delivery_attempts SET completed_at=?,outcome='delivered',duration_ms=? WHERE claim_id=? AND outcome='processing'`, leaseTimestamp(now), duration, token)
+	if err != nil {
+		return false, err
+	}
+	changed, err := attempt.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if changed != 1 {
+		return false, errors.New("delivery attempt transition rejected")
+	}
+	var previousState string
+	if err = tx.QueryRowContext(ctx, `SELECT previous_state FROM audit_events WHERE notification_id=? AND event_type='notification.claimed' ORDER BY occurred_at DESC,id DESC LIMIT 1`, id).Scan(&previousState); err != nil {
+		return false, err
+	}
+	if err = addAudit(ctx, tx, id, "notification.delivered", "system", previousState, "delivered", "{}", "", now); err != nil {
+		return false, err
+	}
+	if err = tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (a *App) processClaim(ctx context.Context, n Notification, token string, deliver func(context.Context) error) (bool, error) {
@@ -882,6 +1374,32 @@ func (a *App) completeInAppClaim(ctx context.Context, n Notification, token stri
 	if _, err = tx.ExecContext(ctx, `INSERT INTO inbox(id,notification_id,recipient,subject,message,delivered_at) VALUES(?,?,?,?,?,?) ON CONFLICT(notification_id) DO NOTHING`, n.ID, n.ID, n.Recipient, n.Subject, n.Message, leaseTimestamp(migrationNow(a))); err != nil {
 		return false, err
 	}
+	var previousState string
+	if err = tx.QueryRowContext(ctx, `SELECT previous_state FROM audit_events WHERE notification_id=? AND event_type='notification.claimed' ORDER BY occurred_at DESC,id DESC LIMIT 1`, n.ID).Scan(&previousState); err != nil {
+		return false, err
+	}
+	now := migrationNow(a)
+	var started string
+	_ = tx.QueryRowContext(ctx, `SELECT started_at FROM delivery_attempts WHERE claim_id=? AND outcome='processing'`, token).Scan(&started)
+	begin, _ := time.Parse(time.RFC3339Nano, started)
+	duration := int64(0)
+	if !begin.IsZero() {
+		duration = now.Sub(begin).Milliseconds()
+	}
+	attempt, err := tx.ExecContext(ctx, `UPDATE delivery_attempts SET completed_at=?,outcome='delivered',duration_ms=? WHERE claim_id=? AND outcome='processing'`, leaseTimestamp(now), duration, token)
+	if err != nil {
+		return false, err
+	}
+	changed, err := attempt.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if changed != 1 {
+		return false, errors.New("delivery attempt transition rejected")
+	}
+	if err = addAudit(ctx, tx, n.ID, "notification.delivered", "system", previousState, "delivered", "{}", "", now); err != nil {
+		return false, err
+	}
 	if err = tx.Commit(); err != nil {
 		return false, err
 	}
@@ -896,39 +1414,44 @@ func (a *App) failClaim(ctx context.Context, n Notification, token string, cause
 	if n.MaxAttempts > 0 {
 		maxAttempts = n.MaxAttempts
 	}
-	if !isRetryable(cause) || n.Attempts >= maxAttempts {
-		res, err := a.db.ExecContext(ctx, `UPDATE notifications SET status='failed',lease_owner='',lease_until='',next_attempt_at='',last_error=? WHERE id=? AND status='processing' AND lease_owner=?`, failureSummary(cause), n.ID, token)
-		if err != nil {
-			return false, err
+	terminal := !isRetryable(cause) || n.Attempts >= maxAttempts
+	due := ""
+	now := migrationNow(a)
+	if !terminal {
+		base, ceiling := a.retryBase, a.retryMaxDelay
+		if base <= 0 {
+			base = time.Second
 		}
-		count, err := res.RowsAffected()
-		if err != nil {
-			return false, err
+		if ceiling <= 0 {
+			ceiling = time.Hour
 		}
-		if count != 1 {
-			return false, errors.New("claim token rejected")
+		sample := .5
+		if a.retrySample != nil {
+			sample = a.retrySample()
+		} else {
+			var b [8]byte
+			if _, err := rand.Read(b[:]); err != nil {
+				return false, err
+			}
+			sample = float64(binary.LittleEndian.Uint64(b[:])>>11) / float64(uint64(1)<<53)
 		}
-		return true, nil
+		due = leaseTimestamp(now.Add(retryDelay(n.Attempts, base, ceiling, sample)))
 	}
-	base, ceiling := a.retryBase, a.retryMaxDelay
-	if base <= 0 {
-		base = time.Second
+	failure := failureSummary(cause)
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
 	}
-	if ceiling <= 0 {
-		ceiling = time.Hour
+	defer tx.Rollback()
+	prev := "processing"
+	next := "retry_scheduled"
+	outcome := "retry_scheduled"
+	if terminal {
+		next = "failed"
+		outcome = "failed"
 	}
-	sample := .5
-	if a.retrySample != nil {
-		sample = a.retrySample()
-	} else {
-		var b [8]byte
-		if _, err := rand.Read(b[:]); err != nil {
-			return false, err
-		}
-		sample = float64(binary.LittleEndian.Uint64(b[:])>>11) / float64(uint64(1)<<53)
-	}
-	due := leaseTimestamp(migrationNow(a).Add(retryDelay(n.Attempts, base, ceiling, sample)))
-	res, err := a.db.ExecContext(ctx, `UPDATE notifications SET status='retry_scheduled',lease_owner='',lease_until='',next_attempt_at=?,last_error=? WHERE id=? AND status='processing' AND lease_owner=?`, due, failureSummary(cause), n.ID, token)
+	query := `UPDATE notifications SET status=?,lease_owner='',lease_until='',next_attempt_at=?,last_error=? WHERE id=? AND status='processing' AND lease_owner=?`
+	res, err := tx.ExecContext(ctx, query, next, due, failure, n.ID, token)
 	if err != nil {
 		return false, err
 	}
@@ -939,24 +1462,47 @@ func (a *App) failClaim(ctx context.Context, n Notification, token string, cause
 	if count != 1 {
 		return false, errors.New("claim token rejected")
 	}
-	return false, nil
+	claim := token
+	duration := int64(0)
+	var started string
+	_ = tx.QueryRowContext(ctx, `SELECT started_at FROM delivery_attempts WHERE claim_id=? AND outcome='processing'`, claim).Scan(&started)
+	begin, _ := time.Parse(time.RFC3339Nano, started)
+	if !begin.IsZero() {
+		duration = now.Sub(begin).Milliseconds()
+	}
+	retry := 0
+	if isRetryable(cause) {
+		retry = 1
+	}
+	attempt, err := tx.ExecContext(ctx, `UPDATE delivery_attempts SET completed_at=?,outcome=?,failure_reason=?,retryable=?,duration_ms=?,next_attempt_at=? WHERE claim_id=? AND outcome='processing'`, leaseTimestamp(now), outcome, failureSummary(cause), retry, duration, due, claim)
+	if err != nil {
+		return false, err
+	}
+	changed, err := attempt.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if changed != 1 {
+		return false, errors.New("delivery attempt transition rejected")
+	}
+	event := `notification.retry_scheduled`
+	if terminal {
+		event = `notification.failed`
+	}
+	if err = addAudit(ctx, tx, n.ID, event, "system", prev, next, `{}`, "", now); err != nil {
+		return false, err
+	}
+	if err = tx.Commit(); err != nil {
+		return false, err
+	}
+	return terminal, nil
 }
 
 func failureSummary(err error) string {
-	var failure DeliveryError
-	if errors.As(err, &failure) && failure.Err != nil {
-		err = failure.Err
+	if isRetryable(err) {
+		return "retryable delivery failure"
 	}
-	s := strings.Map(func(r rune) rune {
-		if r < 32 || r == 127 {
-			return ' '
-		}
-		return r
-	}, err.Error())
-	if len(s) > 500 {
-		s = s[:500]
-	}
-	return s
+	return "permanent delivery failure"
 }
 
 func (a *App) claim(ctx context.Context) (Notification, string, bool, error) {
@@ -977,7 +1523,7 @@ func (a *App) claim(ctx context.Context) (Notification, string, bool, error) {
 	now := migrationNow(a)
 	lease := leaseTimestamp(now.Add(duration))
 	nowText := leaseTimestamp(now)
-	res, err := tx.ExecContext(ctx, `UPDATE notifications SET status='processing',lease_owner=?,lease_until=?,attempts=attempts+1 WHERE id=(SELECT id FROM notifications WHERE (status='pending' OR (status='retry_scheduled' AND next_attempt_at<=?)) ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END,created_at LIMIT 1) AND (status='pending' OR (status='retry_scheduled' AND next_attempt_at<=?))`, token, lease, nowText, nowText)
+	res, err := tx.ExecContext(ctx, `UPDATE notifications SET status='processing',lease_owner=?,lease_until=?,attempts=attempts+1 WHERE id=(SELECT id FROM notifications WHERE status='pending' OR (status='retry_scheduled' AND next_attempt_at<=?) ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END,created_at,id LIMIT 1) AND (status='pending' OR (status='retry_scheduled' AND next_attempt_at<=?))`, token, lease, nowText, nowText)
 	if err != nil {
 		return Notification{}, "", false, err
 	}
@@ -992,6 +1538,27 @@ func (a *App) claim(ctx context.Context) (Notification, string, bool, error) {
 		return Notification{}, "", false, err
 	}
 	n.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
+	started := leaseTimestamp(now)
+	attemptID, err := randomID()
+	if err != nil {
+		return Notification{}, "", false, err
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO delivery_attempts(id,notification_id,attempt_number,claim_id,started_at,completed_at,adapter,outcome) VALUES(?,?,?,?,?,? ,?,'processing')`, attemptID, n.ID, n.Attempts, token, started, "", n.Channel); err != nil {
+		return Notification{}, "", false, err
+	}
+	previousState := "pending"
+	if n.Attempts > 1 {
+		var lastOutcome string
+		if err = tx.QueryRowContext(ctx, `SELECT outcome FROM delivery_attempts WHERE notification_id=? AND attempt_number<? ORDER BY attempt_number DESC,id DESC LIMIT 1`, n.ID, n.Attempts).Scan(&lastOutcome); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return Notification{}, "", false, err
+		}
+		if lastOutcome == "retry_scheduled" {
+			previousState = "retry_scheduled"
+		}
+	}
+	if err = addAudit(ctx, tx, n.ID, "notification.claimed", "system", previousState, "processing", "{}", "", now); err != nil {
+		return Notification{}, "", false, err
+	}
 	if err = tx.Commit(); err != nil {
 		return Notification{}, "", false, err
 	}

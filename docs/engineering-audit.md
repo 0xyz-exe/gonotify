@@ -4,7 +4,11 @@ Updated: 2026-12-07. Scope: local notification engine only; no GoWatch monitorin
 
 ## Baseline evidence
 
-- Local `main` and fetched `origin/main`: `f42911858397e37f0f18bcec1e0bc770f0ebe61b`; working tree already contained uncommitted `retryDelay` helper and test. Preserved both.
+- M2 published commit `99d3d32d3f833c4ac91fee177fe0aaf66d458f02`; exact-head GitHub Actions run `47855700524` passed, including Linux race detection. M3 remains local and uncommitted.
+- M3 local verification: `go test -count=1 ./...`, `go vet ./...`, `go build ./...`, `go mod verify`, `git diff --check` passed; statement coverage 64.0%. Exact-head M3 CI has not run.
+- SMTP STARTTLS/auth success remains unverified; only loopback protocol fixture tested. GitHub Actions warned `actions/checkout@v4` and `actions/setup-go@v5` use deprecated Node.js 20. Preserve both as technical debt.
+- Local Windows race testing unavailable with current CGO-disabled toolchain. Earlier audit evidence below describes a superseded starting baseline, not current state.
+- M3 local `main` descends from the published M2 commit; no M3 commit/push performed.
 - Official Go 1.27.4 Windows/amd64 archive verified against release metadata SHA-256 `178ab98950ac69ab25069307dc6ade79f3816e414cce95b4da166a115cde1e7e` and used from scratch (not globally installed).
 - Baseline full tests: PASS. Baseline repository coverage: 37.0% (`go test -count=1 -coverpkg=./... -coverprofile=coverage.out ./...`).
 - Baseline `go test -count=1 ./...`, `go vet ./...`, `go build ./...`, `go mod verify`: PASS.
@@ -18,12 +22,12 @@ Updated: 2026-12-07. Scope: local notification engine only; no GoWatch monitorin
 |---|---|---|---|
 | Loopback-only default; keep notification scope | `cmd/gonotify/main.go:119`, `README.md`, `PRD.md` | Implemented and verified | Listener binds `127.0.0.1`; no GoWatch checks. No deployment performed. |
 | Retry delay helper, exponential cap, bounded jitter | `cmd/gonotify/main.go:309`, `cmd/gonotify/main_test.go` | Implemented and verified | Unit test covers cap, jitter endpoints, huge attempt, invalid inputs, maximum duration. Helper is not integrated into worker state. |
-| Durable retry / status lifecycle / attempt history / DLQ | `cmd/gonotify/main.go:75,337,442` | Missing | Persist scheduled due-time and attempts; retry only transient failures; exhaustion and permanent failures terminal; survive restart and fence stale claims. |
-| Versioned migration, upgrade, rollback/preservation | `cmd/gonotify/main.go:75-104` | Partially implemented | Startup `CREATE IF NOT EXISTS` and column additions exist; no versioned migration ledger or upgrade/failure preservation suite. |
+| Durable retry / lifecycle / attempt history / DLQ | `cmd/gonotify/main.go` | Implemented locally for M1/M3; M3 final verification pending | SQLite v4 adds durable attempts/audit/replay keys. Fenced claim creates an attempt; delivered/retry/failed update and history are transactional; expired claims record `interrupted`/uncertain before requeue. Failed records form DLQ. Focused replay-to-worker and recovery checks pass; full matrix and exact-head CI remain pending. |
+| Versioned migration, upgrade, rollback/preservation | `cmd/gonotify/main.go:migrate`; `cmd/gonotify/main_test.go:TestVersionedMigrationPreservesLegacyNotificationRows` | Implemented locally; M3 final verification pending | SQLite user_version 4 adds attempt/audit/replay tables idempotently; legacy notification/inbox/idempotency data preservation tests pending for M3 changes. |
 | Atomic capacity and persistent claim leases | `cmd/gonotify/main.go:247,289-307,405-439`; `cmd/gonotify/main_test.go` | Implemented but unverified | Existing tests cover saturation, subprocess claims, lease recovery. Full cross-process/multi-instance operational guarantees are not enabled. |
-| In-app persistent inbox, recipient scoping, read state | `cmd/gonotify/main.go` schema/API | Missing | Inbox records, recipient authorization, read/unread and transactional dedupe absent. |
-| Persistent idempotency key and conflict semantics | `cmd/gonotify/main.go:210-265` | Missing | No principal-scoped key/fingerprint or concurrent/restart duplicate tests. |
-| Delivery adapters, SMTP safety | `cmd/gonotify/main.go:466-471` | Partially implemented | Nil delivery defaults to success; simulated route exists. No durable adapter contract, SMTP, permanent/transient classification, or panic/timeout matrix. |
+| In-app persistent inbox, recipient scoping, read state | `cmd/gonotify/main.go` schema/API; M2 integration tests | Implemented and verified at M2 | Transactional insert/read, recipient-scoped access, cross-recipient denial, restart persistence. |
+| Persistent idempotency key and conflict semantics | `cmd/gonotify/main.go` schema/API; M2 integration tests | Implemented and verified at M2 | Principal-scoped fingerprints, duplicate/capacity concurrency, restart persistence. |
+| Delivery adapters, SMTP safety | `cmd/gonotify/main.go` | Implemented at M2; SMTP TLS/auth interoperability pending | Simulated and SMTP adapters; SMTP remains opt-in. Local protocol fixture and required-TLS downgrade refusal verified; no successful STARTTLS/auth interoperability test. |
 | AuthN/AuthZ, session expiry/revocation, CSRF/origin, throttling | `cmd/gonotify/main.go:133-208` | Partially implemented | API bearer auth and process-local expiring SSE cookie exist. Principal/recipient scopes, revocation, CSRF/origin defense, rate limits, and security regression matrix missing. |
 | Authenticated SSE, durable replay, recipient privacy | `cmd/gonotify/main.go:141-150,495-527` | Partially implemented | Session-protected transient broadcast/heartbeat only; no durable IDs, replay, limits, or shared session state. |
 | Bounded worker pool, panic containment, graceful drain | `cmd/gonotify/main.go:116-129,442-481` | Partially implemented | Four goroutines exist, each serially claims work. No concurrency config, panic containment or verified drain/restart lifecycle. |
