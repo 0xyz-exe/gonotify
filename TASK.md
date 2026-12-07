@@ -24,7 +24,8 @@
 - [ ] Docker/Compose, govulncheck, benchmarks, Playwright E2E.
 - [x] Early-preview README, MIT LICENSE, local screenshot in README; full production documentation remains incomplete.
 - [x] Local HTTP/UI smoke and browser screenshot of the actual loopback app; no full E2E suite or Docker startup test.
-- [ ] GitHub push, remote metadata, Actions result. Public preview publication authorized; stable release remains gated.
+- [x] Public preview published to `0xyz-exe/gonotify` (`main`); initial commit `082632657ac2555ad03dabd7d7fb2effc51bb945`, README screenshot and repository metadata verified remotely; initial GitHub Actions run passed.
+- [ ] Verify latest documentation commit and its exact-head Actions run after README, SECURITY, and TASK edits.
 
 ## Publication / release gate
 Publish only the explicitly authorized early-development preview. Keep the repository description, screenshot caption, and README clear that this is a local prototype. Do not create a versioned release, deploy, or claim production/multi-instance support while material unchecked requirements remain.
