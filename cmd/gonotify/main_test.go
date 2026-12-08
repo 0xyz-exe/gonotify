@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -17,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,7 +37,7 @@ func testApp(t *testing.T) *App {
 	if err := migrate(db); err != nil {
 		t.Fatal(err)
 	}
-	return &App{db: db, key: "test-key", owner: "test-owner", capacity: 1000, subs: make(map[chan Notification]struct{})}
+	return &App{db: db, key: "test-key", owner: "test-owner", capacity: 1000, subs: make(map[chan Notification]struct{}), log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 }
 
 func TestCreateIdempotencyReturnsSameRecordAndConflictsOnChangedPayload(t *testing.T) {
@@ -909,7 +911,176 @@ func TestM3InAppCompletionRequiresExactlyOneOpenAttempt(t *testing.T) {
 	}
 }
 
+func TestShutdownRejectsNewWorkAndReadiness(t *testing.T) {
+	a := testApp(t)
+	h := a.handler()
+	ready := httptest.NewRecorder()
+	h.ServeHTTP(ready, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if ready.Code != http.StatusOK {
+		t.Fatalf("ready status=%d", ready.Code)
+	}
+	a.beginShutdown()
+	ready = httptest.NewRecorder()
+	h.ServeHTTP(ready, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if ready.Code != http.StatusServiceUnavailable {
+		t.Fatalf("shutdown readiness=%d", ready.Code)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/notifications", strings.NewReader(`{}`))
+	r.Header.Set("Authorization", "Bearer test-key")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("shutdown intake=%d", w.Code)
+	}
+	var rows int
+	if err := a.db.QueryRow(`SELECT count(*) FROM notifications`).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("shutdown inserted rows=%d err=%v", rows, err)
+	}
+}
+
+func TestSSEConnectionExitsWhenSubscribersAreClosed(t *testing.T) {
+	a := testApp(t)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.events(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/api/v1/events", nil))
+	}()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		a.mu.Lock()
+		count := len(a.subs)
+		a.mu.Unlock()
+		if count > 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	a.closeSubscribers()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("SSE handler did not exit after subscribers closed")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.subs) != 0 {
+		t.Fatalf("subscriber leak: %d", len(a.subs))
+	}
+}
+
+func TestWorkerPoolShutdownCancelsContextAwareDeliveryAtGrace(t *testing.T) {
+	a := testApp(t)
+	insertPending(t, a, "cancel-on-grace")
+	started := make(chan struct{})
+	a.deliver = func(ctx context.Context, _ Notification) error { close(started); <-ctx.Done(); return ctx.Err() }
+	pool := startWorkerPool(a, context.Background(), 1)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("worker did not start")
+	}
+	began := time.Now()
+	err := pool.Shutdown(20 * time.Millisecond)
+	if err == nil || time.Since(began) > time.Second {
+		t.Fatalf("shutdown err=%v duration=%s", err, time.Since(began))
+	}
+	if a.activeWorkers.Load() != 0 || a.idleWorkers.Load() != 0 {
+		t.Fatalf("worker counts active=%d idle=%d", a.activeWorkers.Load(), a.idleWorkers.Load())
+	}
+}
+
+func TestWorkerPoolStopsClaimsAndDrainsActiveJob(t *testing.T) {
+	a := testApp(t)
+	insertPending(t, a, "drain-job")
+	started := make(chan struct{})
+	release := make(chan struct{})
+	a.deliver = func(ctx context.Context, _ Notification) error {
+		close(started)
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	pool := startWorkerPool(a, context.Background(), 1)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("worker did not start")
+	}
+	pool.StopClaims()
+	if _, _, ok, err := a.claim(context.Background()); err != nil || ok {
+		close(release)
+		pool.Shutdown(time.Second)
+		t.Fatalf("claim remained enabled ok=%v err=%v", ok, err)
+	}
+	close(release)
+	if err := pool.Shutdown(time.Second); err != nil {
+		t.Fatal(err)
+	}
+	var status string
+	if err := a.db.QueryRow(`SELECT status FROM notifications WHERE id='drain-job'`).Scan(&status); err != nil || status != "delivered" {
+		t.Fatalf("drained status=%s err=%v", status, err)
+	}
+	if a.activeWorkers.Load() != 0 || a.idleWorkers.Load() != 0 {
+		t.Fatalf("worker counts active=%d idle=%d", a.activeWorkers.Load(), a.idleWorkers.Load())
+	}
+}
+
+func TestInvokeDeliveryContainsPanicAndReturnsAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := invokeDelivery(ctx, func(context.Context) error { return nil }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled delivery err=%v", err)
+	}
+	var panicked adapterPanic
+	err := invokeDelivery(context.Background(), func(context.Context) error { panic("secret provider response") })
+	if !errors.As(err, &panicked) || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("panic error leaked or unclassified: %v", err)
+	}
+}
+
+func TestWorkerPoolRecoversFromAdapterPanic(t *testing.T) {
+	a := testApp(t)
+	insertPending(t, a, "panic-job")
+	insertPending(t, a, "after-panic")
+	var calls atomic.Int32
+	a.deliver = func(context.Context, Notification) error {
+		if calls.Add(1) == 1 {
+			panic("sensitive panic details")
+		}
+		return nil
+	}
+	pool := startWorkerPool(a, context.Background(), 1)
+	defer pool.Shutdown(time.Second)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		var status string
+		_ = a.db.QueryRow(`SELECT status FROM notifications WHERE id='after-panic'`).Scan(&status)
+		if status == "delivered" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var first, second string
+	_ = a.db.QueryRow(`SELECT status FROM notifications WHERE id='panic-job'`).Scan(&first)
+	_ = a.db.QueryRow(`SELECT status FROM notifications WHERE id='after-panic'`).Scan(&second)
+	if first != "delivered" || second != "delivered" {
+		t.Fatalf("panic recovery states first=%s second=%s", first, second)
+	}
+	var count int
+	if err := a.db.QueryRow(`SELECT count(*) FROM delivery_attempts WHERE notification_id='panic-job' AND outcome='interrupted'`).Scan(&count); err != nil || count < 1 {
+		t.Fatalf("interrupted attempts=%d err=%v", count, err)
+	}
+	var outcome string
+	if err := a.db.QueryRow(`SELECT outcome FROM delivery_attempts WHERE notification_id='panic-job' ORDER BY attempt_number DESC LIMIT 1`).Scan(&outcome); err != nil || outcome != "delivered" {
+		t.Fatalf("panic attempt outcome=%s err=%v", outcome, err)
+	}
+}
+
 func TestM3DeliveredStateCannotBeClaimedAgain(t *testing.T) {
+	t.Parallel()
 	a := testApp(t)
 	insertPending(t, a, "delivered-terminal")
 	n, token, ok, err := a.claim(context.Background())

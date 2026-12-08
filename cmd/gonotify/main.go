@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -270,25 +271,32 @@ func addAudit(ctx context.Context, tx *sql.Tx, notificationID, event, actor, pre
 }
 
 type App struct {
-	adapters      map[string]DeliveryAdapter
-	db            *sql.DB
-	key           string
-	principalID   string
-	principals    map[string]string
-	mu            sync.Mutex
-	subs          map[chan Notification]struct{}
-	log           *slog.Logger
-	owner         string
-	capacity      int
-	leaseDuration time.Duration
-	jobTimeout    time.Duration
-	retryBase     time.Duration
-	retryMaxDelay time.Duration
-	maxAttempts   int
-	now           func() time.Time
-	retrySample   func() float64
-	deliver       func(context.Context, Notification) error
-	sessions      map[string]time.Time
+	adapters          map[string]DeliveryAdapter
+	db                *sql.DB
+	key               string
+	principalID       string
+	principals        map[string]string
+	mu                sync.Mutex
+	subs              map[chan Notification]struct{}
+	log               *slog.Logger
+	owner             string
+	capacity          int
+	leaseDuration     time.Duration
+	jobTimeout        time.Duration
+	retryBase         time.Duration
+	retryMaxDelay     time.Duration
+	maxAttempts       int
+	now               func() time.Time
+	retrySample       func() float64
+	deliver           func(context.Context, Notification) error
+	sessions          map[string]time.Time
+	stopping          atomic.Bool
+	claimMu           sync.Mutex
+	shutdownOnce      sync.Once
+	shutdownCloseOnce sync.Once
+	shutdownDone      chan struct{}
+	activeWorkers     atomic.Int32
+	idleWorkers       atomic.Int32
 }
 
 func migrationNow(a *App) time.Time {
@@ -379,6 +387,67 @@ func migrate(db *sql.DB) error {
 	return tx.Commit()
 }
 
+type adapterPanic struct{}
+
+func (adapterPanic) Error() string { return "delivery adapter panic; outcome uncertain" }
+
+func invokeDelivery(ctx context.Context, deliver func(context.Context) error) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	defer func() {
+		if recover() != nil {
+			err = adapterPanic{}
+		}
+	}()
+	return deliver(ctx)
+}
+
+type workerPool struct {
+	app     *App
+	ctx     context.Context
+	cancel  context.CancelFunc
+	workers sync.WaitGroup
+}
+
+func startWorkerPool(a *App, parent context.Context, count int) *workerPool {
+	if count < 1 {
+		count = 1
+	}
+	if count > 64 {
+		count = 64
+	}
+	ctx, cancel := context.WithCancel(parent)
+	p := &workerPool{app: a, ctx: ctx, cancel: cancel}
+	for i := 0; i < count; i++ {
+		p.workers.Add(1)
+		go func() { defer p.workers.Done(); a.worker(ctx) }()
+	}
+	return p
+}
+
+func (p *workerPool) StopClaims() { p.app.beginShutdown() }
+
+func (p *workerPool) Shutdown(grace time.Duration) error {
+	p.app.beginShutdown()
+	done := make(chan struct{})
+	go func() { p.workers.Wait(); close(done) }()
+	if grace <= 0 {
+		grace = time.Second
+	}
+	t := time.NewTimer(grace)
+	defer t.Stop()
+	select {
+	case <-done:
+		p.cancel()
+		return nil
+	case <-t.C:
+		p.cancel()
+		<-done
+		return errors.New("worker shutdown deadline exceeded; active deliveries cancelled")
+	}
+}
+
 func main() {
 	key := os.Getenv("GONOTIFY_API_KEY")
 	if len(key) < 32 {
@@ -445,33 +514,131 @@ func main() {
 	if err = a.recoverClaims(ctx); err != nil {
 		panic(err)
 	}
-	for i := 0; i < 4; i++ {
-		go a.worker(ctx)
+	workers := 4
+	if raw := os.Getenv("GONOTIFY_WORKERS"); raw != "" {
+		parsed, parseErr := strconv.Atoi(raw)
+		if parseErr != nil || parsed < 1 || parsed > 64 {
+			panic("GONOTIFY_WORKERS must be between 1 and 64")
+		}
+		workers = parsed
 	}
+	grace := 15 * time.Second
+	if raw := os.Getenv("GONOTIFY_SHUTDOWN_GRACE"); raw != "" {
+		d, e := time.ParseDuration(raw)
+		if e != nil || d <= 0 {
+			panic("GONOTIFY_SHUTDOWN_GRACE must be a positive duration")
+		}
+		grace = d
+	}
+	pool := startWorkerPool(a, context.Background(), workers)
 	srv := &http.Server{Addr: "127.0.0.1:8080", Handler: a.handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 0, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 1 << 20}
-	go func() {
-		<-ctx.Done()
-		c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(c)
-	}()
-	a.log.Info("GoNotify listening", "addr", srv.Addr)
-	if err = srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		a.log.Error("server failed", "error", err)
-		os.Exit(1)
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.ListenAndServe() }()
+	a.log.Info("GoNotify listening", "addr", srv.Addr, "workers", workers)
+	select {
+	case sig := <-signals:
+		a.log.Info("shutdown requested", "signal", sig.String())
+	case err = <-serveErr:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			a.log.Error("server failed", "error", err)
+		}
 	}
+	a.beginShutdown()
+	// Give HTTP/SSE handlers a short independent bound, then close remaining streams.
+	httpGrace := grace
+	if httpGrace > 2*time.Second {
+		httpGrace = 2 * time.Second
+	}
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), httpGrace)
+	_ = srv.Shutdown(shutdownCtx)
+	shutdownCancel()
+	a.closeSubscribers()
+	_ = srv.Close()
+	if err = pool.Shutdown(grace); err != nil {
+		a.log.Error("worker shutdown", "error", err)
+	}
+	pool.cancel()
+	_ = srv.Close()
+	a.finishShutdown()
+	if err = <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
+		a.log.Error("server failed", "error", err)
+	}
+	if err = db.Close(); err != nil {
+		a.log.Error("database close failed", "error", err)
+	}
+}
+
+func (a *App) rejectWhileStopping(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		a.claimMu.Lock()
+		defer a.claimMu.Unlock()
+		if a.stopping.Load() {
+			http.Error(w, "shutting down", http.StatusServiceUnavailable)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (a *App) shutdownSignal() <-chan struct{} {
+	a.shutdownOnce.Do(func() { a.shutdownDone = make(chan struct{}) })
+	return a.shutdownDone
+}
+
+func (a *App) closeSubscribers() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for ch := range a.subs {
+		close(ch)
+		delete(a.subs, ch)
+	}
+}
+
+func (a *App) beginShutdown() <-chan struct{} {
+	done := a.shutdownSignal()
+	a.claimMu.Lock()
+	a.stopping.Store(true)
+	a.claimMu.Unlock()
+	a.shutdownCloseOnce.Do(func() { close(a.shutdownDone) })
+	return done
+}
+
+func (a *App) finishShutdown() {
+	a.beginShutdown()
+	a.shutdownCloseOnce.Do(func() { close(a.shutdownDone) })
 }
 
 func (a *App) handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK); io.WriteString(w, "ok\n") })
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		if a.stopping.Load() {
+			http.Error(w, "shutting down", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		io.WriteString(w, "ok\n")
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		if a.stopping.Load() {
+			http.Error(w, "shutting down", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		io.WriteString(w, "ready\n")
+	})
+	mux.HandleFunc("GET /metrics/workers", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]int32{"active": a.activeWorkers.Load(), "idle": a.idleWorkers.Load()})
+	})
 	mux.HandleFunc("GET /app.js", func(w http.ResponseWriter, r *http.Request) {
 		b, _ := assets.ReadFile("web/app.js")
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		_, _ = w.Write(b)
 	})
 	mux.HandleFunc("GET /api/v1/notifications", a.auth(a.list))
-	mux.HandleFunc("POST /api/v1/notifications", a.auth(a.create))
+	mux.HandleFunc("POST /api/v1/notifications", a.rejectWhileStopping(a.auth(a.create)))
 	mux.HandleFunc("DELETE /api/v1/notifications/{id}", a.auth(a.cancelNotification))
 	mux.HandleFunc("GET /api/v1/inbox", a.auth(a.listInbox))
 	mux.HandleFunc("GET /api/v1/inbox/{id}", a.auth(a.getInbox))
@@ -480,7 +647,7 @@ func (a *App) handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/notifications/{id}/audit", a.auth(a.listAudit))
 	mux.HandleFunc("GET /api/v1/dead-letter", a.auth(a.listDeadLetter))
 	mux.HandleFunc("GET /api/v1/dead-letter/{id}", a.auth(a.getDeadLetter))
-	mux.HandleFunc("POST /api/v1/dead-letter/{id}/replay", a.auth(a.replayDeadLetter))
+	mux.HandleFunc("POST /api/v1/dead-letter/{id}/replay", a.rejectWhileStopping(a.auth(a.replayDeadLetter)))
 	mux.HandleFunc("POST /api/v1/session", a.auth(a.createBrowserSession))
 	mux.HandleFunc("GET /api/v1/events", a.sessionAuth(a.events))
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
@@ -1330,12 +1497,8 @@ func (a *App) processClaim(ctx context.Context, n Notification, token string, de
 			}
 		}
 	}()
-	done := make(chan error, 1)
-	go func() { done <- deliver(jobCtx) }()
-	var workErr error
-	select {
-	case workErr = <-done:
-	case <-jobCtx.Done():
+	workErr := invokeDelivery(jobCtx, deliver)
+	if workErr == nil && jobCtx.Err() != nil {
 		workErr = jobCtx.Err()
 	}
 	close(stop)
@@ -1506,6 +1669,11 @@ func failureSummary(err error) string {
 }
 
 func (a *App) claim(ctx context.Context) (Notification, string, bool, error) {
+	a.claimMu.Lock()
+	defer a.claimMu.Unlock()
+	if a.stopping.Load() || ctx.Err() != nil {
+		return Notification{}, "", false, nil
+	}
 	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Notification{}, "", false, err
@@ -1591,43 +1759,68 @@ func (a *App) delivery(ctx context.Context, n Notification) error {
 }
 
 func (a *App) worker(ctx context.Context) {
-	tick := time.NewTicker(100 * time.Millisecond)
+	tick := time.NewTicker(25 * time.Millisecond)
 	defer tick.Stop()
 	for {
+		if a.stopping.Load() || ctx.Err() != nil {
+			return
+		}
+		a.idleWorkers.Add(1)
 		select {
 		case <-ctx.Done():
+			a.idleWorkers.Add(-1)
+			return
+		case <-a.shutdownSignal():
+			a.idleWorkers.Add(-1)
 			return
 		case <-tick.C:
-			if err := a.recoverClaims(ctx); err != nil {
-				if ctx.Err() == nil {
-					a.log.Error("lease recovery failed", "error", err)
-				}
-				continue
+			a.idleWorkers.Add(-1)
+		}
+		if a.stopping.Load() {
+			return
+		}
+		if err := a.recoverClaims(ctx); err != nil {
+			if ctx.Err() == nil {
+				a.log.Error("lease recovery failed", "error", err)
 			}
-			n, token, ok, err := a.claim(ctx)
-			if err != nil {
-				if ctx.Err() == nil {
-					a.log.Error("claim failed", "error", err)
-				}
-				continue
+			continue
+		}
+		if a.stopping.Load() {
+			return
+		}
+		n, token, ok, err := a.claim(ctx)
+		if err != nil {
+			if ctx.Err() == nil && !a.stopping.Load() {
+				a.log.Error("claim failed", "error", err)
 			}
-			if !ok {
-				continue
-			}
-			// Simulation is immediate; adapters can use the bounded context and renewed lease.
+			continue
+		}
+		if !ok {
+			continue
+		}
+		a.activeWorkers.Add(1)
+		func() {
+			defer a.activeWorkers.Add(-1)
 			deliver := a.deliver
 			if deliver == nil {
 				deliver = func(workCtx context.Context, n Notification) error { return a.delivery(workCtx, n) }
 			}
-			completed, err := a.processClaim(ctx, n, token, func(workCtx context.Context) error { return deliver(workCtx, n) })
-			if err != nil {
-				if ctx.Err() != nil {
-					continue
+			completed, processErr := a.processClaim(ctx, n, token, func(workCtx context.Context) error { return deliver(workCtx, n) })
+			if processErr != nil {
+				var panicked adapterPanic
+				if errors.As(processErr, &panicked) {
+					if recoverErr := a.recoverClaimAsInterrupted(context.Background(), n.ID, token); recoverErr != nil {
+						a.log.Error("panic recovery persistence failed", "notification_id", n.ID, "error", recoverErr)
+					}
+					return
 				}
-				terminal, failErr := a.failClaim(ctx, n, token, err)
+				if ctx.Err() != nil || a.stopping.Load() {
+					return
+				}
+				terminal, failErr := a.failClaim(ctx, n, token, processErr)
 				if failErr != nil {
 					a.log.Error("retry scheduling failed", "id", n.ID, "error", failErr)
-					continue
+					return
 				}
 				if terminal {
 					n.Status = "failed"
@@ -1635,14 +1828,47 @@ func (a *App) worker(ctx context.Context) {
 					n.Status = "retry_scheduled"
 				}
 				a.publish(n)
-				continue
+				return
 			}
 			if completed {
 				n.Status = "delivered"
 				a.publish(n)
 			}
-		}
+		}()
 	}
+}
+
+func (a *App) recoverClaimAsInterrupted(ctx context.Context, id, token string) error {
+	a.log.Error("delivery adapter panic recovered", "notification_id", id, "outcome", "uncertain")
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := migrationNow(a)
+	res, err := tx.ExecContext(ctx, `UPDATE notifications SET status='pending',lease_owner='',lease_until='' WHERE id=? AND status='processing' AND lease_owner=?`, id, token)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return errors.New("interrupted notification transition rejected")
+	}
+	res, err = tx.ExecContext(ctx, `UPDATE delivery_attempts SET completed_at=?,outcome='interrupted',failure_reason='worker panic; delivery outcome uncertain' WHERE claim_id=? AND outcome='processing'`, leaseTimestamp(now), token)
+	if err != nil {
+		return err
+	}
+	n, err = res.RowsAffected()
+	if err != nil || n != 1 {
+		return errors.New("interrupted attempt transition rejected")
+	}
+	if err = addAudit(ctx, tx, id, "notification.interrupted", "system", "processing", "pending", `{"reason":"worker_panic","delivery_outcome":"uncertain"}`, "", now); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 func (a *App) publish(n Notification) {
 	a.mu.Lock()

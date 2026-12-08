@@ -13,6 +13,14 @@
 - [ ] Overall multi-instance deployment remains unsupported: browser sessions and SSE subscribers are process-local; no shared event/session store, graceful worker drain/restart test, nor end-to-end browser suite. Linux race verification pending CI. Windows race detector unavailable locally (CGO missing); Playwright package unavailable locally.
 - [x] Current prototype README, PRD, SECURITY, STYLEGUIDE, TECHSTACK, SKILLS status docs written.
 
+## M4 worker lifecycle — local partial, unpublished
+- [x] M3 baseline acceptance reviewed against current code/tests: SQLite v4 attempt/audit/replay schema, lifecycle transitions and fencing, authenticated DLQ/attempt/audit routes, principal-scoped replay/idempotency, transactional capacity admission, original failure rows retained, restart and legacy migration tests present. The published M3 exact-head checks remain evidence; current local M4 suite rerun also passes.
+- [x] Existing worker path now accepts bounded `GONOTIFY_WORKERS` (default 4, max 64); active/idle counters reflect workers; shutdown gate prevents claims and POST notification/replay requests; `/readyz` and `/healthz` return 503 during shutdown.
+- [x] SIGINT/SIGTERM control path marks stopping, performs HTTP shutdown (SSE handlers get request cancellation), drains workers up to `GONOTIFY_SHUTDOWN_GRACE` (default 15s), cancels contexts after deadline, then closes DB after worker join. Job adapter execution remains context-deadline bounded; lease heartbeat is joined before fenced completion.
+- [x] Adapter panic is contained at adapter execution boundary; sanitized panic type/outcome logged, attempt marked interrupted/uncertain and claim recovered, worker continues.
+- [x] Focused shutdown/worker/in-app-attempt/SQLite subprocess tests pass. Full `go test -count=1 ./...`, `go vet ./...`, `go build ./...`, `go mod verify`, and `git diff --check` pass. Coverage measured 65.7%. Focused shutdown/SSE/worker/SQLite recovery tests passed; the earlier shutdown/worker/SQLite subset passed 10 repetitions. SMTP local-fixture timeout test and existing restart/process-recovery tests passed in targeted runs.
+- [ ] M4 incomplete: add/verify shutdown timeout/SSE/subprocess cases, SMTP network cancellation/deadline behavior, repeated contention and process recovery; CI race, commit and push pending. Local Windows race unavailable (CGO disabled). Do not describe this partial slice as M4 complete.
+
 ## Not done / not verified
 - [ ] Correct HTTP route/static JS wiring, secure request processing, durable capacity/backpressure.
 - [ ] Tests: unit, integration, concurrency, race detector, fuzz, security regression, coverage.
