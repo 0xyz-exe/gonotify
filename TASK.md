@@ -22,23 +22,18 @@
 - [x] Commit `3e941fd388a7af8edf3bb350a0a56af936359ce3` pushed to `main`; exact-head Actions run `47962034221` passed, including `go test -race -count=1 ./...`: https://github.com/0xyz-exe/gonotify/actions/runs/47962034221
 - [ ] Product DoD remains incomplete: shutdown process-level signal/grace timing test, full SMTP cancellation/interoperability, Linux race beyond current single CI run, security hardening, durable SSE replay, complete dashboard, Docker, cross-browser/accessibility tests and 80% coverage target. Keep loopback-only; no release.
 
-## Not done / not verified
-- [ ] Correct HTTP route/static JS wiring, secure request processing, durable capacity/backpressure.
-- [ ] Tests: unit, integration, concurrency, race detector, fuzz, security regression, coverage.
-- [ ] Full API/auth/session/CSRF/scopes/rate limiting/recipient authorization.
-- [ ] M3 implementation remains local pending publication: SQLite v4 attempts/audit/replay keys; failed-state DLQ; bounded authenticated endpoints; idempotent linked replay through worker; cancellation and lease-expiry uncertainty handling. After in-app completion fencing fix, full checks passed (`go test -count=1 ./...`, `go vet ./...`, `go build ./...`, `go mod verify`, `git diff --check`); coverage 65.0% (`go test -count=1 -coverpkg=./... -coverprofile=coverage.out ./...`). Focused lifecycle/DLQ/replay tests passed. Local Windows race detector unavailable (CGO disabled); exact-head Linux race CI, commit and push remain pending. See `README.md` and `docs/architecture.md`.
-- [ ] Preserve SMTP successful TLS/auth interoperability verification and GitHub Actions Node.js 20 deprecation warning as technical debt.
-- [x] Durable retry milestone (local): versioned SQLite schema extension persists attempts, max attempts, due time, sanitized failure detail; worker schedules token-fenced transient retries, claims only due jobs, terminalizes permanent/exhausted failures. Legacy rows preserved; repeated migration is safe. Integration tests cover worker availability during backoff, due gating, restart persistence, success after retry, permanent failure, exhaustion, cancelled/stale token rejection. Local Windows/amd64 tests, vet, build, module verification and diff check passed; publication/CI pending.
-- [ ] Full API/auth/session/CSRF/scopes/rate limiting/recipient authorization.
-- [x] M2 published at `99d3d32d3f833c4ac91fee177fe0aaf66d458f02`; local full checks passed, coverage 65.3%, exact-head GitHub Actions run `47855700524` passed including Linux race. SMTP STARTTLS-success/auth interoperability remains unverified; CI Node.js 20 deprecation warnings for checkout@v4/setup-go@v5 remain technical debt. SMTP tested against loopback SMTP protocol fixture; no external email sent.
-- [ ] SSE auth, IDs/replay, limits, slow-consumer tests, lifecycle leak checks.
-- [ ] Dashboard requirements, accessibility, responsive/theme/user workflows.
-- [ ] OpenAPI, architecture documentation, migration/retention policy.
-- [ ] Docker/Compose, govulncheck, benchmarks, Playwright E2E.
-- [x] Early-preview README, MIT LICENSE, local screenshot in README; full production documentation remains incomplete.
-- [x] Local HTTP/UI smoke and browser screenshot of the actual loopback app; no full E2E suite or Docker startup test.
-- [x] Public preview published to `0xyz-exe/gonotify` (`main`); initial commit `082632657ac2555ad03dabd7d7fb2effc51bb945`, README screenshot and repository metadata verified remotely; initial GitHub Actions run passed.
-- [ ] Verify latest documentation commit and its exact-head Actions run after README, SECURITY, and TASK edits.
+## Remaining product gaps (not blockers for the published prototype)
+- [ ] Full API security lifecycle: login throttling, API rate limits, CSRF/origin validation, session revocation and credential rotation need review/implementation.
+- [ ] Durable SSE event replay, slow-consumer limits and broader lifecycle leak coverage.
+- [ ] Separate management pages (details, queue, worker monitor, retry history, DLQ/replay, inbox, event-stream, settings) are not present in the embedded UI. Do not create fictional screenshots; only the actual dashboard screenshot is currently published. Mobile screenshot inventory and functional-page screenshots remain unmet.
+- [ ] Docker/Compose, OpenAPI, migration/retention guide, govulncheck, benchmark and automated Playwright E2E.
+- [ ] Shutdown signal/grace timeout process-level integration test; successful SMTP provider STARTTLS/auth interoperability. SMTP fixture tests do not validate a real provider. Adapter goroutines must cooperate with context cancellation.
+- [ ] Statement coverage is 65.4%, below the 80% target. Windows race detection unavailable locally; exact-head Linux race CI passed.
+- [ ] GitHub Actions `actions/checkout@v4` and `actions/setup-go@v5` emit Node.js 20 deprecation warnings.
+- [x] Actual desktop dashboard screenshot, complete prototype README, MIT license and repository metadata are published. Screenshot is a real authenticated local application state populated with synthetic data; mobile view was inspected but is not an authenticated artifact.
+- [x] Latest docs commit `5c3b0997fcb473244ca03db637301aac08a528e1`; exact-head Actions run `47965203582` passed all Go checks including Linux race. Remote `main` matches local HEAD; README and `docs/screenshots/dashboard-full.png` resolve on GitHub.
+- [x] Repository is public, default branch `main`, MIT license. Description and 20 topics are configured.
+- [x] Latest documentation/source commit `5c3b0997fcb473244ca03db637301aac08a528e1` has exact-head Go checks and Linux race CI pass (`47965203582`). README and desktop dashboard image are remotely readable; repository metadata queried successfully.
 
 ## Publication / release gate
 Publish only the explicitly authorized early-development preview. Keep the repository description, screenshot caption, and README clear that this is a local prototype. Do not create a versioned release, deploy, or claim production/multi-instance support while material unchecked requirements remain.
