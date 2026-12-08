@@ -30,13 +30,13 @@
 ## Remaining product gaps (not blockers for the published prototype)
 - [ ] Full API security lifecycle: login throttling, API rate limits, CSRF/origin validation, session revocation and credential rotation need review/implementation.
 - [ ] Durable SSE event replay, slow-consumer limits and broader lifecycle leak coverage.
-- [ ] Separate management pages (details, queue, worker monitor, retry history, DLQ/replay, inbox, event-stream, settings) are not present in the embedded UI. Do not create fictional screenshots; only the actual dashboard screenshot is currently published. Mobile screenshot inventory and functional-page screenshots remain unmet.
+- [ ] Separate management pages (queue, retry history, replay history, event stream, settings) are not present. Dashboard has notification details/history, worker metrics, inbox, DLQ summary/replay control. Desktop and mobile captures exist; no distinct per-page screenshots.
 - [ ] Docker/Compose, OpenAPI, migration/retention guide, govulncheck, benchmark and automated Playwright E2E.
 - [ ] Shutdown signal/grace timeout process-level integration test; successful SMTP provider STARTTLS/auth interoperability. SMTP fixture tests do not validate a real provider. Adapter goroutines must cooperate with context cancellation.
 - [ ] Current local statement coverage is 66.6%, below the 80% target. Windows race detection unavailable locally; prior published exact-head Linux race CI passed.
 - [ ] GitHub Actions `actions/checkout@v4` and `actions/setup-go@v5` emit Node.js 20 deprecation warnings.
 - [x] Actual desktop and mobile dashboard screenshots are captured from the authenticated loopback app with synthetic data, visually inspected, and linked from README.
-- [ ] Detail UI/list-isolation/dashboard slice has local tests and browser verification; publish then verify exact-head CI before claiming remote completion.
+- [x] Slice `0205003764eb273b0c731431149b60a2533a0d27` is pushed; exact-head Actions run `47975920775` passed Linux `go test -race`, vet, build and module verification. Local Go checks passed with 66.6% statement coverage. README, both screenshots, Go API/test, and UI changes included.
 - [x] Repository is public, default branch `main`, MIT license. Description and 20 topics are configured.
 - [x] Latest documentation/source commit `5c3b0997fcb473244ca03db637301aac08a528e1` has exact-head Go checks and Linux race CI pass (`47965203582`). README and desktop dashboard image are remotely readable; repository metadata queried successfully.
 
