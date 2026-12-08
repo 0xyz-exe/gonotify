@@ -638,6 +638,7 @@ func (a *App) handler() http.Handler {
 		_, _ = w.Write(b)
 	})
 	mux.HandleFunc("GET /api/v1/notifications", a.auth(a.list))
+	mux.HandleFunc("GET /api/v1/notifications/{id}", a.auth(a.getNotification))
 	mux.HandleFunc("POST /api/v1/notifications", a.rejectWhileStopping(a.auth(a.create)))
 	mux.HandleFunc("DELETE /api/v1/notifications/{id}", a.auth(a.cancelNotification))
 	mux.HandleFunc("GET /api/v1/inbox", a.auth(a.listInbox))
@@ -1160,8 +1161,33 @@ func writeNotification(w http.ResponseWriter, n Notification) {
 	_ = json.NewEncoder(w).Encode(n)
 }
 
+func (a *App) getNotification(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !a.owns(r, id) {
+		http.NotFound(w, r)
+		return
+	}
+	var n Notification
+	var created string
+	err := a.db.QueryRowContext(r.Context(), `SELECT id,channel,recipient,subject,message,priority,status,created_at,attempts,max_attempts,last_error FROM notifications WHERE id=?`, id).Scan(&n.ID, &n.Channel, &n.Recipient, &n.Subject, &n.Message, &n.Priority, &n.Status, &created, &n.Attempts, &n.MaxAttempts, &n.FailureReason)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	n.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(n)
+}
+
 func (a *App) list(w http.ResponseWriter, r *http.Request) {
-	rows, err := a.db.QueryContext(r.Context(), `SELECT id,channel,recipient,subject,message,priority,status,created_at FROM notifications ORDER BY created_at DESC LIMIT 100`)
+	query := `SELECT id,channel,recipient,subject,message,priority,status,created_at FROM notifications ORDER BY created_at DESC LIMIT 100`
+	var rows *sql.Rows
+	var err error
+	if principal := a.principal(r); principal != "administrator" {
+		rows, err = a.db.QueryContext(r.Context(), `SELECT id,channel,recipient,subject,message,priority,status,created_at FROM notifications WHERE recipient=? ORDER BY created_at DESC LIMIT 100`, principal)
+	} else {
+		rows, err = a.db.QueryContext(r.Context(), query)
+	}
 	if err != nil {
 		http.Error(w, "query failed", 500)
 		return

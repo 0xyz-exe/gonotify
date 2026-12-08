@@ -40,6 +40,71 @@ func testApp(t *testing.T) *App {
 	return &App{db: db, key: "test-key", owner: "test-owner", capacity: 1000, subs: make(map[chan Notification]struct{}), log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 }
 
+func TestNotificationListScopesRecipients(t *testing.T) {
+	a := testApp(t)
+	a.principals = map[string]string{"list-token-alpha": "alpha", "list-token-bravo": "bravo"}
+	for _, item := range []struct{ token, recipient string }{{"list-token-alpha", "alpha"}, {"list-token-bravo", "bravo"}} {
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/notifications", strings.NewReader(fmt.Sprintf(`{"channel":"simulated","recipient":%q,"subject":"%s only","message":"private"}`, item.recipient, item.recipient)))
+		r.Header.Set("Authorization", "Bearer "+item.token)
+		w := httptest.NewRecorder()
+		a.handler().ServeHTTP(w, r)
+		if w.Code != http.StatusAccepted {
+			t.Fatalf("create for %s status=%d", item.recipient, w.Code)
+		}
+	}
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/notifications", nil)
+	r.Header.Set("Authorization", "Bearer list-token-alpha")
+	w := httptest.NewRecorder()
+	a.handler().ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("list status=%d", w.Code)
+	}
+	var got []Notification
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Recipient != "alpha" {
+		t.Fatalf("recipient list leaked another principal: %+v", got)
+	}
+}
+
+func TestNotificationDetailRouteReturnsExistingRecordAndScopesRecipient(t *testing.T) {
+	a := testApp(t)
+	a.principals = map[string]string{"detail-token-alpha": "alpha", "detail-token-bravo": "bravo"}
+	created := httptest.NewRequest(http.MethodPost, "/api/v1/notifications", strings.NewReader(`{"channel":"simulated","recipient":"alpha","subject":"detail","message":"body"}`))
+	created.Header.Set("Authorization", "Bearer detail-token-alpha")
+	w := httptest.NewRecorder()
+	a.handler().ServeHTTP(w, created)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("create status=%d body=%s", w.Code, w.Body.String())
+	}
+	var n Notification
+	if err := json.Unmarshal(w.Body.Bytes(), &n); err != nil {
+		t.Fatal(err)
+	}
+	request := func(token string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, "/api/v1/notifications/"+n.ID, nil)
+		r.Header.Set("Authorization", "Bearer "+token)
+		result := httptest.NewRecorder()
+		a.handler().ServeHTTP(result, r)
+		return result
+	}
+	owner := request("detail-token-alpha")
+	if owner.Code != http.StatusOK {
+		t.Fatalf("owner status=%d body=%s", owner.Code, owner.Body.String())
+	}
+	var got Notification
+	if err := json.Unmarshal(owner.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != n.ID || got.Subject != "detail" || got.Message != "body" {
+		t.Fatalf("detail=%+v", got)
+	}
+	if other := request("detail-token-bravo"); other.Code != http.StatusNotFound {
+		t.Fatalf("foreign principal status=%d", other.Code)
+	}
+}
+
 func TestCreateIdempotencyReturnsSameRecordAndConflictsOnChangedPayload(t *testing.T) {
 	a := testApp(t)
 	a.capacity = 1

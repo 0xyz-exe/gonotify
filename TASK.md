@@ -14,11 +14,16 @@
 - [x] Current prototype README, PRD, SECURITY, STYLEGUIDE, TECHSTACK, SKILLS status docs written.
 
 ## M4 worker lifecycle — published implementation; overall product still incomplete
+- [x] Notification detail API and dashboard actions for details/attempt/audit; owner-scoped access test passed. Local browser flow verified create → delivered notification → details/history using isolated SQLite and synthetic content.
+- [x] Recipient notification-list data leakage fixed: recipient-scoped SQL query; test first failed by returning both recipients' rows, then passed after fix. Detail endpoint separately rejects foreign recipient (404).
+- [x] Dashboard additions expose queue worker counts, authenticated inbox listing, and authenticated failed-notification/replay controls. JavaScript syntax, full Go suite, vet, build, module verification and diff check pass; full local coverage 66.6%.
+- [x] Browser exercise against the local app confirmed connected worker metrics, synthetic inbox entries, create → SSE updates → inbox refresh, details plus attempts/audit. Captured/visually inspected authenticated full desktop dashboard and 390px mobile viewport.
+- [ ] DLQ replay behavior has not been exercised from UI; no failed fixture was seeded. Do not claim replay UI verified.
 - [x] M3 baseline reviewed against implementation and test evidence: SQLite v4 attempts/audit/replay, lifecycle fencing, authenticated DLQ/attempt/audit routes, principal-scoped replay/idempotency, capacity admission, preserved original failure history, restart and migration coverage. Published M3 exact-head CI was green.
 - [x] Bounded workers via `GONOTIFY_WORKERS` (default 4, range 1..64); runtime active/idle counts; claim and intake shutdown fencing; readiness returns 503 while stopping.
 - [x] SIGINT/SIGTERM shutdown: stop claims, bounded HTTP/SSE close, drain jobs up to `GONOTIFY_SHUTDOWN_GRACE` (default 15s), cancel contexts, join workers, then close DB. Adapter panic recovery marks delivery uncertain, preserves attempt history, recovers claim.
 - [x] Focused shutdown/SSE/worker/SQLite recovery tests passed; shutdown/worker/SQLite subset passed 10 repetitions. SMTP local fixture timeout and existing process/restart recovery tests passed.
-- [x] Windows/amd64 final checks passed after final code changes: `go test -count=1 ./...`, `go vet ./...`, `go build ./...`, `go mod verify`, `git diff --check`; coverage 65.4% on final committed code.
+- [x] Windows/amd64 final checks passed after final code changes: `go test -count=1 ./...`, `go vet ./...`, `go build ./...`, `go mod verify`, `git diff --check`; coverage was 66.6% after this UI/security slice; the earlier published M4 commit measured 65.4%.
 - [x] Commit `3e941fd388a7af8edf3bb350a0a56af936359ce3` pushed to `main`; exact-head Actions run `47962034221` passed, including `go test -race -count=1 ./...`: https://github.com/0xyz-exe/gonotify/actions/runs/47962034221
 - [ ] Product DoD remains incomplete: shutdown process-level signal/grace timing test, full SMTP cancellation/interoperability, Linux race beyond current single CI run, security hardening, durable SSE replay, complete dashboard, Docker, cross-browser/accessibility tests and 80% coverage target. Keep loopback-only; no release.
 
@@ -28,10 +33,10 @@
 - [ ] Separate management pages (details, queue, worker monitor, retry history, DLQ/replay, inbox, event-stream, settings) are not present in the embedded UI. Do not create fictional screenshots; only the actual dashboard screenshot is currently published. Mobile screenshot inventory and functional-page screenshots remain unmet.
 - [ ] Docker/Compose, OpenAPI, migration/retention guide, govulncheck, benchmark and automated Playwright E2E.
 - [ ] Shutdown signal/grace timeout process-level integration test; successful SMTP provider STARTTLS/auth interoperability. SMTP fixture tests do not validate a real provider. Adapter goroutines must cooperate with context cancellation.
-- [ ] Statement coverage is 65.4%, below the 80% target. Windows race detection unavailable locally; exact-head Linux race CI passed.
+- [ ] Current local statement coverage is 66.6%, below the 80% target. Windows race detection unavailable locally; prior published exact-head Linux race CI passed.
 - [ ] GitHub Actions `actions/checkout@v4` and `actions/setup-go@v5` emit Node.js 20 deprecation warnings.
-- [x] Actual desktop dashboard screenshot, complete prototype README, MIT license and repository metadata are published. Screenshot is a real authenticated local application state populated with synthetic data; mobile view was inspected but is not an authenticated artifact.
-- [x] Latest docs commit `5c3b0997fcb473244ca03db637301aac08a528e1`; exact-head Actions run `47965203582` passed all Go checks including Linux race. Remote `main` matches local HEAD; README and `docs/screenshots/dashboard-full.png` resolve on GitHub.
+- [x] Actual desktop and mobile dashboard screenshots are captured from the authenticated loopback app with synthetic data, visually inspected, and linked from README.
+- [ ] Detail UI/list-isolation/dashboard slice has local tests and browser verification; publish then verify exact-head CI before claiming remote completion.
 - [x] Repository is public, default branch `main`, MIT license. Description and 20 topics are configured.
 - [x] Latest documentation/source commit `5c3b0997fcb473244ca03db637301aac08a528e1` has exact-head Go checks and Linux race CI pass (`47965203582`). README and desktop dashboard image are remotely readable; repository metadata queried successfully.
 

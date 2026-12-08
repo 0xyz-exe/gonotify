@@ -6,7 +6,19 @@ A self-hosted Go notification service prototype with a persistent SQLite queue, 
 
 ![GoNotify dashboard](docs/screenshots/dashboard-full.png)
 
-Captured from the actual loopback application at 1440 × 1600 with synthetic local data. The current embedded UI provides API-key connection, notification creation/listing, and live in-process SSE updates. It does not yet provide the separate management pages listed in the long-term product plan; this screenshot does not imply otherwise.
+Captured from the actual loopback application at 1440 × 4000 with synthetic local data. It shows the single-page dashboard: notifications, one notification’s details/attempt/audit history, worker counts, inbox, DLQ state, and live SSE events. At a 390px mobile width, content collapses to one column; the notification table wraps in the current compact UI. These are sections on one dashboard, not separate management pages. Unsupported screens are not represented.
+
+## Screenshot gallery
+
+Only genuine rendered application states are included. The inbox, worker metrics, DLQ summary and detail history are sections of the dashboard, not separate routes/pages.
+
+| Screenshot | View |
+|---|---|
+| [Full dashboard](docs/screenshots/dashboard-full.png) | 1440px desktop; notification list, detail/history, worker counts, inbox, DLQ and SSE panels |
+| [Mobile dashboard](docs/screenshots/mobile-dashboard.png) | 390px viewport; responsive single-column layout |
+| [Original dashboard preview](docs/screenshots/dashboard-local-preview.png) | Earlier unauthenticated prototype capture; retained for history, not representative of the current UI |
+
+No separate queue, worker, retry-history, DLQ-detail, replay-history, event-stream or settings screenshots exist because those separate pages are not implemented. The dashboard does not expose a settings editor or retry/replay-history view.
 
 ## Features currently implemented
 
@@ -17,7 +29,7 @@ Captured from the actual loopback application at 1440 × 1600 with synthetic loc
 - Principal-scoped persistent `Idempotency-Key`: matching requests reuse accepted work; changed payloads conflict.
 - SQLite v4 persistent delivery attempts and append-only audit events; authenticated attempt, audit, DLQ inspection and replay routes.
 - Simulated adapter; optional SMTP adapter (off by default), supporting disabled, required STARTTLS, or implicit TLS.
-- Embedded vanilla HTML/JavaScript dashboard, bound to `127.0.0.1:8080`.
+- Embedded vanilla HTML/JavaScript dashboard, bound to `127.0.0.1:8080`, with notification create/list/cancel/detail, attempt/audit inspection, live worker counts, recipient inbox view, DLQ replay controls and live SSE updates. These are sections on one dashboard, not distinct management pages.
 
 ## Quick start
 
@@ -78,7 +90,7 @@ go test -count=1 -coverpkg=./... -coverprofile=coverage.out ./...
 git diff --check
 ```
 
-Latest local validation: tests, vet, build, module verification and diff check passed; measured statement coverage was 65.4%. GitHub Actions Linux race run passed on commit `3e941fd388a7af8edf3bb350a0a56af936359ce3`: <https://github.com/0xyz-exe/gonotify/actions/runs/47962034221>. This does not establish the remaining product/security requirements or an 80% coverage target. CI currently emits Node.js 20 deprecation warnings from its action versions.
+Latest local validation: tests, vet, build, module verification and diff check passed; measured statement coverage was 66.6%. GitHub Actions Linux race run passed on commit `3e941fd388a7af8edf3bb350a0a56af936359ce3`: <https://github.com/0xyz-exe/gonotify/actions/runs/47962034221>. This does not establish the remaining product/security requirements or an 80% coverage target. CI currently emits Node.js 20 deprecation warnings from its action versions.
 
 ## Architecture
 
