@@ -78,7 +78,7 @@ go test -count=1 -coverpkg=./... -coverprofile=coverage.out ./...
 git diff --check
 ```
 
-Latest local validation: tests, vet, build, module verification and diff check passed; measured statement coverage was 65.7%. GitHub Actions Linux race run passed on commit `3e941fd388a7af8edf3bb350a0a56af936359ce3`: <https://github.com/0xyz-exe/gonotify/actions/runs/47962034221>. This does not establish the remaining product/security requirements or an 80% coverage target. CI currently emits Node.js 20 deprecation warnings from its action versions.
+Latest local validation: tests, vet, build, module verification and diff check passed; measured statement coverage was 65.4%. GitHub Actions Linux race run passed on commit `3e941fd388a7af8edf3bb350a0a56af936359ce3`: <https://github.com/0xyz-exe/gonotify/actions/runs/47962034221>. This does not establish the remaining product/security requirements or an 80% coverage target. CI currently emits Node.js 20 deprecation warnings from its action versions.
 
 ## Architecture
 
